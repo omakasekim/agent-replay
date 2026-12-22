@@ -1,8 +1,28 @@
 import type { FileHeatmapEntry, ReplaySession, SessionStep, StepKind, StepOutcome } from './types.ts';
+import { priceRequest, resolveClaudePricing, type RequestUsage } from './pricing.ts';
 
-function estimateCostUsd(input: number, cacheRead: number, output: number): number {
-  // Approximate frontier coding model pricing per 1M tokens ($3/M in, $0.30/M cache read, $15/M out)
-  return (input * 3 + cacheRead * 0.3 + output * 15) / 1_000_000;
+/**
+ * Cost of one request: the model's published Claude API price when the model ID is in
+ * the price table (see pricing.ts), otherwise a flat $3 in / $0.30 cache read /
+ * $3.75 cache write / $15 out per MTok estimate.
+ */
+function estimateCostUsd(model: string | undefined, usage: RequestUsage): number {
+  const pricing = resolveClaudePricing(model);
+  if (pricing) return priceRequest(pricing, usage);
+  const writes = (usage.cacheWrite5mTokens ?? 0) + (usage.cacheWrite1hTokens ?? 0);
+  return (usage.inputTokens * 3 + usage.cacheReadTokens * 0.3 + writes * 3.75 + usage.outputTokens * 15) / 1_000_000;
+}
+
+/** Cache-write token counts from an API `usage` object (5-minute and 1-hour TTLs). */
+function cacheWrites(usage: Record<string, unknown>): { cacheWrite5mTokens: number; cacheWrite1hTokens: number } {
+  const split = usage.cache_creation;
+  if (isRecord(split)) {
+    return {
+      cacheWrite5mTokens: Number(split.ephemeral_5m_input_tokens ?? 0) || 0,
+      cacheWrite1hTokens: Number(split.ephemeral_1h_input_tokens ?? 0) || 0,
+    };
+  }
+  return { cacheWrite5mTokens: Number(usage.cache_creation_input_tokens ?? 0) || 0, cacheWrite1hTokens: 0 };
 }
 
 type DiffOp = { type: 'context' | 'add' | 'del'; text: string; oldLn: number | null; newLn: number | null };
@@ -224,7 +244,7 @@ function applyEdit(text: string, oldString: string, newString: string, replaceAl
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
-function normalizeStepFromGeneric(raw: Record<string, unknown>, idx: number): SessionStep {
+function normalizeStepFromGeneric(raw: Record<string, unknown>, idx: number, sessionModel?: string): SessionStep {
   const kindRaw = String(raw.kind ?? raw.type ?? 'reasoning').toLowerCase();
   const kind: StepKind =
     kindRaw === 'read' || kindRaw === 'edit' || kindRaw === 'write' || kindRaw === 'command' || kindRaw === 'search'
@@ -233,10 +253,19 @@ function normalizeStepFromGeneric(raw: Record<string, unknown>, idx: number): Se
   const inputTokens = Number(raw.inputTokens ?? raw.input_tokens ?? 0) || 0;
   const cacheReadTokens = Number(raw.cacheReadTokens ?? raw.cache_read_input_tokens ?? 0) || 0;
   const outputTokens = Number(raw.outputTokens ?? raw.output_tokens ?? 0) || 0;
+  const writes = cacheWrites(raw);
+  const cacheWrite5mTokens = Number(raw.cacheWriteTokens ?? 0) || writes.cacheWrite5mTokens;
+  const model = typeof raw.model === 'string' ? raw.model : sessionModel;
   const costUsd =
     typeof raw.costUsd === 'number'
       ? raw.costUsd
-      : estimateCostUsd(inputTokens, cacheReadTokens, outputTokens);
+      : estimateCostUsd(model, {
+          inputTokens,
+          cacheReadTokens,
+          outputTokens,
+          cacheWrite5mTokens,
+          cacheWrite1hTokens: writes.cacheWrite1hTokens,
+        });
 
   return {
     index: idx,
@@ -274,7 +303,7 @@ function parseJsonlEvents(lines: string[]): { model: string; steps: SessionStep[
 
     // Handle direct step-array JSONL
     if (typeof obj.kind === 'string' && typeof obj.summary === 'string') {
-      steps.push(normalizeStepFromGeneric(obj, steps.length));
+      steps.push(normalizeStepFromGeneric(obj, steps.length, model));
       continue;
     }
 
@@ -285,6 +314,8 @@ function parseJsonlEvents(lines: string[]): { model: string; steps: SessionStep[
     const inTok = Number(usage.input_tokens ?? 0) || 0;
     const cacheTok = Number(usage.cache_read_input_tokens ?? 0) || 0;
     const outTok = Number(usage.output_tokens ?? 0) || 0;
+    const writeTok = cacheWrites(usage);
+    const msgModel = typeof msg.model === 'string' ? msg.model : model;
 
     const content = Array.isArray(msg.content) ? msg.content : [];
     let usageAttributed = false;
@@ -345,6 +376,8 @@ function parseJsonlEvents(lines: string[]): { model: string; steps: SessionStep[
         const iTok = usageAttributed ? 0 : inTok;
         const cTok = usageAttributed ? 0 : cacheTok;
         const oTok = usageAttributed ? 0 : outTok;
+        const w5Tok = usageAttributed ? 0 : writeTok.cacheWrite5mTokens;
+        const w1Tok = usageAttributed ? 0 : writeTok.cacheWrite1hTokens;
         usageAttributed = true;
 
         steps.push({
@@ -365,7 +398,13 @@ function parseJsonlEvents(lines: string[]): { model: string; steps: SessionStep[
           inputTokens: iTok,
           cacheReadTokens: cTok,
           outputTokens: oTok,
-          costUsd: estimateCostUsd(iTok, cTok, oTok),
+          costUsd: estimateCostUsd(msgModel, {
+            inputTokens: iTok,
+            cacheReadTokens: cTok,
+            outputTokens: oTok,
+            cacheWrite5mTokens: w5Tok,
+            cacheWrite1hTokens: w1Tok,
+          }),
         });
         if (typeof block.id === 'string') {
           toolUseById.set(block.id, stepIdx);
@@ -404,7 +443,7 @@ export function buildReplaySession(
     try {
       const parsed = JSON.parse(trimmed) as unknown;
       const fromItems = (items: unknown[]) =>
-        items.filter(isRecord).map((item, idx) => normalizeStepFromGeneric(item, idx));
+        items.filter(isRecord).map((item, idx) => normalizeStepFromGeneric(item, idx, model));
       if (Array.isArray(parsed)) {
         steps = fromItems(parsed);
       } else if (isRecord(parsed)) {

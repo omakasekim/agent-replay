@@ -1,7 +1,7 @@
 ---
 name: agent-replay
 description: >
-  AI coding agent time-travel debugger with thrash-loop root-cause scoring, 6-model pricing comparator, live prompt/context budget trimmer, and MCP tool radar.
+  AI coding agent time-travel debugger with thrash-loop root-cause scoring, 8-model pricing comparator, live prompt/context budget trimmer, and MCP tool radar.
 license: MIT
 ---
 

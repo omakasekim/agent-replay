@@ -1,4 +1,5 @@
 import type { ReplaySession } from './types.ts';
+import { CLAUDE_PRICE_TABLE, priceRequest, resolveClaudePricing } from './pricing.ts';
 
 export interface ModelPricing {
   id: string;
@@ -8,9 +9,18 @@ export interface ModelPricing {
   outputPerM: number;
 }
 
+const CURRENT_CLAUDE_IDS = ['claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'];
+
+/**
+ * Models offered in the "what would this session cost on X" comparison. Claude rows come
+ * from CLAUDE_PRICE_TABLE (pricing.ts: Anthropic pricing page, retrieved 2026-12-22).
+ * The non-Anthropic rows are unchanged from 0.2.0 and were not re-verified.
+ */
 export const MODEL_PRICING_TABLE: ModelPricing[] = [
-  { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', inputPerM: 3.0, cacheReadPerM: 0.3, outputPerM: 15.0 },
-  { id: 'claude-opus-4-1', label: 'Claude Opus 4.1', inputPerM: 15.0, cacheReadPerM: 1.5, outputPerM: 75.0 },
+  ...CURRENT_CLAUDE_IDS.map((id) => {
+    const r = CLAUDE_PRICE_TABLE.find((p) => p.id === id)!;
+    return { id: r.id, label: r.label, inputPerM: r.inputPerM, cacheReadPerM: r.cacheReadPerM, outputPerM: r.outputPerM };
+  }),
   { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', inputPerM: 1.25, cacheReadPerM: 0.125, outputPerM: 10.0 },
   { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', inputPerM: 0.3, cacheReadPerM: 0.03, outputPerM: 2.5 },
   { id: 'gpt-4.1', label: 'GPT-4.1', inputPerM: 2.0, cacheReadPerM: 0.5, outputPerM: 8.0 },
@@ -35,6 +45,12 @@ export interface SessionEfficiencyReport {
 }
 
 export function estimateCostForModel(session: ReplaySession, pricing: ModelPricing): number {
+  const claude = resolveClaudePricing(pricing.id);
+  if (claude) {
+    // Price each step as its own request so per-request tiers (Claude Haiku 5.5) apply.
+    const usd = session.steps.reduce((acc, s) => acc + priceRequest(claude, s), 0);
+    return Number(usd.toFixed(4));
+  }
   const { inputTokens, cacheReadTokens, outputTokens } = session.totals;
   const usd =
     (inputTokens * pricing.inputPerM +

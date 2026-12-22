@@ -417,7 +417,7 @@ export function App() {
         <McpTopologyRadar />
       ) : (
       <>
-      {/* Efficiency Score + 6-Model Cost Comparator Strip */}
+      {/* Efficiency Score + 8-Model Cost Comparator Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#090D16] px-4 py-1.5 text-[11px]">
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 font-mono font-bold text-violet-200">

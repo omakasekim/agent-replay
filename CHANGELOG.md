@@ -2,6 +2,19 @@
 
 All notable changes to agent-replay are documented in this file.
 
+## [0.3.0] - 2026-12-22
+
+### Added
+- **Per-model Claude pricing** (`src/core/pricing.ts`): 23 price rows from Anthropic's pricing page (https://platform.claude.com/docs/en/about-claude/pricing, retrieved 2026-12-22): Fable 5.2 / 5.1 / 5, Mythos 5.2 / 5.1 / 5, Opus 5.6 / 5.5 / 5 / 4.8 / 4.7 / 4.6 / 4.5 / 4.1 / 4, Sonnet 5.6 / 5.5 / 5 / 4.6 / 4.5 / 4, Haiku 5.5 (both prompt-length tiers) and Haiku 4.5, each with input, 5-minute and 1-hour cache write, cache read and output prices. Retired models whose prices are still listed stay in, so old transcripts keep pricing correctly.
+- `resolveClaudePricing` maps transcript model IDs to rows: `claude-opus-5-5`, `claude-opus-5-5[1m]`, `global.anthropic.claude-fable-5-2`, `claude-sonnet-4-5-20250929`, `us.anthropic.claude-sonnet-4-5-20250929-v1:0`, `claude-sonnet-4-5@20250929` and so on.
+
+### Changed
+- **Step costs follow the transcript model.** Every step used to be priced at a flat $3 / $0.30 / $15 per MTok whatever the model, so an Opus 4.1 session showed 5x too cheap and a Haiku 5.5 session 30x too expensive. Steps are now priced with the model's row, including cache writes (`cache_creation.ephemeral_5m/1h_input_tokens`, or `cache_creation_input_tokens` as 5-minute writes), which were ignored before. Unknown models keep the flat estimate, now also charging cache writes at $3.75.
+- **Cost comparator**: Claude Sonnet 4.5 ($3 / $15) and Opus 4.1 ($15 / $75) are replaced by the current lineup, Claude Fable 5.2 ($8 / $40), Opus 5.6 ($4 / $20), Sonnet 5.6 ($2 / $10) and Haiku 5.5 (from $0.10 / $0.50), so it compares 8 models instead of 6. Claude rows are priced per step, so Haiku 5.5's long-prompt tier applies. Gemini and OpenAI rows are unchanged and were not re-verified.
+
+### Tests
+- 20 -> 46 tests: model ID mapping (current, dated, Bedrock/Vertex and `[1m]` IDs, prefix collisions such as `claude-opus-4` vs `claude-opus-4-1`, unknown IDs), cache write multipliers for every row, Haiku 5.5 tiering, and JSONL / step-array costs by model.
+
 ## [0.2.0] - 2026-12-22
 
 ### Security
