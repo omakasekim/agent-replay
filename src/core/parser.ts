@@ -5,57 +5,191 @@ function estimateCostUsd(input: number, cacheRead: number, output: number): numb
   return (input * 3 + cacheRead * 0.3 + output * 15) / 1_000_000;
 }
 
-export function buildUnifiedDiffLines(
-  filePath: string,
-  beforeText: string,
-  afterText: string,
-): Array<{ type: 'context' | 'add' | 'del'; text: string; oldLn: number | null; newLn: number | null }> {
-  const a = beforeText.split('\n');
-  const b = afterText.split('\n');
+type DiffOp = { type: 'context' | 'add' | 'del'; text: string; oldLn: number | null; newLn: number | null };
+
+/** Edit distances above this fall back to delete-all/add-all for the changed region. */
+const MAX_EDIT_DISTANCE = 2_000;
+
+/**
+ * Myers O((N+M)·D) shortest edit script for a[a0..a1) -> b[b0..b1). Returns ops in order,
+ * or null when the edit distance exceeds MAX_EDIT_DISTANCE.
+ */
+function myersDiff(a: string[], a0: number, a1: number, b: string[], b0: number, b1: number): DiffOp[] | null {
+  const n = a1 - a0;
+  const m = b1 - b0;
+  const max = Math.min(n + m, MAX_EDIT_DISTANCE);
+  const offset = max + 1;
+  const v = new Int32Array(2 * max + 3);
+  const trace: Int32Array[] = [];
+  let found = -1;
+  for (let d = 0; d <= max && found < 0; d++) {
+    // Snapshot of the furthest-reaching x per diagonal before step d, window [-d, d].
+    trace.push(v.slice(offset - d, offset + d + 1));
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? v[offset + k + 1] : v[offset + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && a[a0 + x] === b[b0 + y]) {
+        x++;
+        y++;
+      }
+      v[offset + k] = x;
+      if (x >= n && y >= m) {
+        found = d;
+        break;
+      }
+    }
+  }
+  if (found < 0) return null;
+
+  const rev: DiffOp[] = [];
+  let x = n;
+  let y = m;
+  for (let d = found; d > 0; d--) {
+    const snap = trace[d];
+    const at = (k: number) => snap[k + d];
+    const k = x - y;
+    const prevK = k === -d || (k !== d && at(k - 1) < at(k + 1)) ? k + 1 : k - 1;
+    const prevX = at(prevK);
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      rev.push({ type: 'context', text: a[a0 + x - 1], oldLn: a0 + x, newLn: b0 + y });
+      x--;
+      y--;
+    }
+    if (x === prevX) {
+      rev.push({ type: 'add', text: b[b0 + y - 1], oldLn: null, newLn: b0 + y });
+      y--;
+    } else {
+      rev.push({ type: 'del', text: a[a0 + x - 1], oldLn: a0 + x, newLn: null });
+      x--;
+    }
+  }
+  while (x > 0 && y > 0) {
+    rev.push({ type: 'context', text: a[a0 + x - 1], oldLn: a0 + x, newLn: b0 + y });
+    x--;
+    y--;
+  }
+  return rev.reverse();
+}
+
+/**
+ * Line diff of two arrays: trims the common prefix and suffix, then runs a Myers
+ * shortest-edit-script diff on the middle. Agent edits usually touch a few lines of a
+ * large file, so the diff stays exact and fast for files with thousands of lines.
+ */
+function diffLineArrays(a: string[], b: string[]): DiffOp[] {
   const n = a.length;
   const m = b.length;
+  let pre = 0;
+  while (pre < n && pre < m && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while (suf < n - pre && suf < m - pre && a[n - 1 - suf] === b[m - 1 - suf]) suf++;
 
-  // LCS dynamic programming table (fine for file edits; cap fallback for huge files)
-  if (n * m > 40_000) {
-    return [
-      ...a.map((text, idx) => ({ type: 'del' as const, text, oldLn: idx + 1, newLn: null })),
-      ...b.map((text, idx) => ({ type: 'add' as const, text, oldLn: null, newLn: idx + 1 })),
-    ];
+  const ops: DiffOp[] = [];
+  for (let k = 0; k < pre; k++) ops.push({ type: 'context', text: a[k], oldLn: k + 1, newLn: k + 1 });
+
+  const aEnd = n - suf;
+  const bEnd = m - suf;
+  const middle = myersDiff(a, pre, aEnd, b, pre, bEnd);
+  if (middle) {
+    for (const op of middle) ops.push(op);
+  } else {
+    for (let k = pre; k < aEnd; k++) ops.push({ type: 'del', text: a[k], oldLn: k + 1, newLn: null });
+    for (let k = pre; k < bEnd; k++) ops.push({ type: 'add', text: b[k], oldLn: null, newLn: k + 1 });
   }
 
-  const dp: Uint16Array[] = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-    }
+  for (let k = 0; k < suf; k++) {
+    ops.push({ type: 'context', text: a[aEnd + k], oldLn: aEnd + k + 1, newLn: bEnd + k + 1 });
   }
-
-  const ops: Array<{ type: 'context' | 'add' | 'del'; text: string; oldLn: number | null; newLn: number | null }> = [];
-  let i = 0;
-  let j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) {
-      ops.push({ type: 'context', text: a[i], oldLn: i + 1, newLn: j + 1 });
-      i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      ops.push({ type: 'del', text: a[i], oldLn: i + 1, newLn: null });
-      i++;
-    } else {
-      ops.push({ type: 'add', text: b[j], oldLn: null, newLn: j + 1 });
-      j++;
-    }
-  }
-  while (i < n) {
-    ops.push({ type: 'del', text: a[i], oldLn: i + 1, newLn: null });
-    i++;
-  }
-  while (j < m) {
-    ops.push({ type: 'add', text: b[j], oldLn: null, newLn: j + 1 });
-    j++;
-  }
-  void filePath;
   return ops;
+}
+
+/** Splits text into lines without the phantom empty line after a trailing newline. */
+function splitLines(text: string): { lines: string[]; missingFinalNewline: boolean } {
+  if (text === '') return { lines: [], missingFinalNewline: false };
+  const endsWithNewline = text.endsWith('\n');
+  const lines = (endsWithNewline ? text.slice(0, -1) : text).split('\n');
+  return { lines, missingFinalNewline: !endsWithNewline };
+}
+
+export function buildUnifiedDiffLines(filePath: string, beforeText: string, afterText: string): DiffOp[] {
+  void filePath;
+  return diffLineArrays(splitLines(beforeText).lines, splitLines(afterText).lines);
+}
+
+const NO_EOL = '\u0000no-eol';
+const PATCH_CONTEXT = 3;
+
+/**
+ * Builds a `git apply`-compatible unified diff (3 lines of context per hunk, correct
+ * line counts, and "\ No newline at end of file" markers). Returns '' when equal.
+ */
+function buildFilePatch(path: string, oldText: string, newText: string, note: string): string {
+  if (oldText === newText) return '';
+  const oldSplit = splitLines(oldText);
+  const newSplit = splitLines(newText);
+  // Tag a last line that has no newline so "x" and "x\n" compare as different lines.
+  const tag = (s: { lines: string[]; missingFinalNewline: boolean }) =>
+    s.missingFinalNewline ? [...s.lines.slice(0, -1), s.lines[s.lines.length - 1] + NO_EOL] : s.lines;
+  const ops = diffLineArrays(tag(oldSplit), tag(newSplit));
+
+  const changeIdx: number[] = [];
+  ops.forEach((op, k) => {
+    if (op.type !== 'context') changeIdx.push(k);
+  });
+  if (changeIdx.length === 0) return '';
+
+  // Group changes whose context windows touch into hunks.
+  const groups: Array<[number, number]> = [];
+  for (const k of changeIdx) {
+    const last = groups[groups.length - 1];
+    if (last && k - last[1] <= PATCH_CONTEXT * 2) last[1] = k;
+    else groups.push([k, k]);
+  }
+
+  const out: string[] = [
+    `--- ${oldText === '' ? '/dev/null' : `a/${path}`}`,
+    `+++ ${newText === '' ? '/dev/null' : `b/${path}`}`,
+  ];
+  const cleanNote = note.replace(/[\r\n]+/g, ' ').trim();
+  groups.forEach(([first, last], g) => {
+    const from = Math.max(0, first - PATCH_CONTEXT);
+    const to = Math.min(ops.length - 1, last + PATCH_CONTEXT);
+    const slice = ops.slice(from, to + 1);
+    let oldStart = 0;
+    let newStart = 0;
+    let oldCount = 0;
+    let newCount = 0;
+    // Line before the hunk on each side, for start positions of empty sides.
+    let oldBefore = 0;
+    let newBefore = 0;
+    for (let k = 0; k < from; k++) {
+      if (ops[k].type !== 'add') oldBefore++;
+      if (ops[k].type !== 'del') newBefore++;
+    }
+    for (const op of slice) {
+      if (op.type !== 'add') {
+        if (!oldStart) oldStart = op.oldLn ?? 0;
+        oldCount++;
+      }
+      if (op.type !== 'del') {
+        if (!newStart) newStart = op.newLn ?? 0;
+        newCount++;
+      }
+    }
+    if (oldCount === 0) oldStart = oldBefore;
+    if (newCount === 0) newStart = newBefore;
+    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${g === 0 && cleanNote ? ` ${cleanNote}` : ''}`);
+    for (const op of slice) {
+      const prefix = op.type === 'add' ? '+' : op.type === 'del' ? '-' : ' ';
+      if (op.text.endsWith(NO_EOL)) {
+        out.push(prefix + op.text.slice(0, -NO_EOL.length), '\\ No newline at end of file');
+      } else {
+        out.push(prefix + op.text);
+      }
+    }
+  });
+  return out.join('\n') + '\n';
 }
 
 export function generateRevertPatch(session: ReplaySession, stepIndex: number): string {
@@ -63,20 +197,8 @@ export function generateRevertPatch(session: ReplaySession, stepIndex: number): 
   if (!step || !step.targetFile) return '# Selected step did not modify a file.';
   const before = step.afterContent ?? '';
   const after = step.beforeContent ?? '';
-  const diffLines = buildUnifiedDiffLines(step.targetFile, before, after);
-  const oldLines = before ? before.split('\n').length : 0;
-  const newLines = after ? after.split('\n').length : 0;
-  const body = diffLines
-    .map((l) => `${l.type === 'add' ? '+' : l.type === 'del' ? '-' : ' '}${l.text}`)
-    .join('\n');
-
-  return [
-    `--- a/${step.targetFile}`,
-    `+++ b/${step.targetFile}`,
-    `@@ -${oldLines ? 1 : 0},${oldLines} +${newLines ? 1 : 0},${newLines} @@ Revert step #${step.index + 1}: ${step.summary}`,
-    body,
-    '',
-  ].join('\n');
+  const patch = buildFilePatch(step.targetFile, before, after, `Revert step #${step.index + 1}: ${step.summary}`);
+  return patch || `# Step #${step.index + 1} did not change ${step.targetFile}.\n`;
 }
 
 export function generateRollbackFromStepPatch(session: ReplaySession, targetStepIndex: number): string {
@@ -86,19 +208,21 @@ export function generateRollbackFromStepPatch(session: ReplaySession, targetStep
 
   const chunks: string[] = [];
   for (const p of allPaths) {
-    const finalText = finalSnap[p] ?? '';
-    const targetText = targetSnap[p] ?? '';
-    if (finalText === targetText) continue;
-    const diffLines = buildUnifiedDiffLines(p, finalText, targetText);
-    const oldCnt = finalText ? finalText.split('\n').length : 0;
-    const newCnt = targetText ? targetText.split('\n').length : 0;
-    chunks.push(
-      `--- a/${p}\n+++ b/${p}\n@@ -${oldCnt ? 1 : 0},${oldCnt} +${newCnt ? 1 : 0},${newCnt} @@ Rollback to step #${targetStepIndex + 1}\n` +
-        diffLines.map((l) => `${l.type === 'add' ? '+' : l.type === 'del' ? '-' : ' '}${l.text}`).join('\n'),
-    );
+    const patch = buildFilePatch(p, finalSnap[p] ?? '', targetSnap[p] ?? '', `Rollback to step #${targetStepIndex + 1}`);
+    if (patch) chunks.push(patch);
   }
-  return chunks.length > 0 ? chunks.join('\n') + '\n' : `# Working tree matches step #${targetStepIndex + 1}; no rollback needed.\n`;
+  return chunks.length > 0 ? chunks.join('') : `# Working tree matches step #${targetStepIndex + 1}; no rollback needed.\n`;
 }
+
+/** Literal (non-regex, no `$` patterns) replacement of the first or every occurrence. */
+function applyEdit(text: string, oldString: string, newString: string, replaceAll: boolean): string {
+  if (oldString === '') return text;
+  if (replaceAll) return text.split(oldString).join(newString);
+  const at = text.indexOf(oldString);
+  return at === -1 ? text : text.slice(0, at) + newString + text.slice(at + oldString.length);
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 function normalizeStepFromGeneric(raw: Record<string, unknown>, idx: number): SessionStep {
   const kindRaw = String(raw.kind ?? raw.type ?? 'reasoning').toLowerCase();
@@ -187,20 +311,34 @@ function parseJsonlEvents(lines: string[]): { model: string; steps: SessionStep[
                   ? 'command'
                   : 'search';
 
-        const prevContent = filePath ? liveFiles.get(filePath) ?? '' : undefined;
+        // Edit / MultiEdit carry old_string/new_string pairs; MultiEdit nests them in `edits`.
+        const edits = (Array.isArray(input.edits) ? input.edits : [input]).filter(
+          (e): e is Record<string, unknown> =>
+            isRecord(e) && typeof e.old_string === 'string' && typeof e.new_string === 'string',
+        );
+        const known = filePath !== undefined && liveFiles.has(filePath);
+        // A file first seen in an Edit is only known through its old_string(s).
+        let prevContent = filePath
+          ? known
+            ? liveFiles.get(filePath)
+            : kind === 'edit' && edits.length > 0
+              ? edits.map((e) => e.old_string as string).join('\n')
+              : ''
+          : undefined;
         let nextContent = prevContent;
         if (filePath && kind === 'write' && typeof input.content === 'string') {
           nextContent = input.content;
           liveFiles.set(filePath, nextContent);
-        } else if (
-          filePath &&
-          kind === 'edit' &&
-          typeof input.old_string === 'string' &&
-          typeof input.new_string === 'string'
-        ) {
-          const base = prevContent ?? input.old_string;
-          nextContent = base.replace(input.old_string, input.new_string);
+        } else if (filePath && kind === 'edit' && edits.length > 0) {
+          let text = prevContent ?? '';
+          for (const e of edits) {
+            text = applyEdit(text, e.old_string as string, e.new_string as string, e.replace_all === true);
+          }
+          nextContent = text;
           liveFiles.set(filePath, nextContent);
+        } else if (!known) {
+          prevContent = filePath ? '' : undefined;
+          nextContent = prevContent;
         }
 
         const stepIdx = steps.length;
@@ -242,7 +380,7 @@ function parseJsonlEvents(lines: string[]): { model: string; steps: SessionStep[
                 ? block.content.map((c) => (typeof c?.text === 'string' ? c.text : '')).join('\n')
                 : '';
           steps[idx].outputPreview = textOut.slice(0, 800);
-          if (block.is_error === true || /\b(FAIL|Error:|Command exited with code [1-9])\b/.test(textOut)) {
+          if (block.is_error === true || /\bFAIL\b|\bError:|Command exited with code [1-9]\d*\b/.test(textOut)) {
             steps[idx].outcome = 'fail';
           }
         }
@@ -265,14 +403,22 @@ export function buildReplaySession(
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
       const parsed = JSON.parse(trimmed) as unknown;
+      const fromItems = (items: unknown[]) =>
+        items.filter(isRecord).map((item, idx) => normalizeStepFromGeneric(item, idx));
       if (Array.isArray(parsed)) {
-        steps = parsed.map((item, idx) => normalizeStepFromGeneric(item as Record<string, unknown>, idx));
-      } else if (parsed && typeof parsed === 'object') {
-        const obj = parsed as Record<string, unknown>;
-        if (typeof obj.title === 'string') title = obj.title;
-        if (typeof obj.model === 'string') model = obj.model;
-        if (Array.isArray(obj.steps)) {
-          steps = obj.steps.map((item, idx) => normalizeStepFromGeneric(item as Record<string, unknown>, idx));
+        steps = fromItems(parsed);
+      } else if (isRecord(parsed)) {
+        if (typeof parsed.title === 'string') title = parsed.title;
+        if (typeof parsed.model === 'string') model = parsed.model;
+        if (Array.isArray(parsed.steps)) {
+          steps = fromItems(parsed.steps);
+        } else {
+          // A one-line JSONL transcript parses as a single event object.
+          const jsonl = parseJsonlEvents([trimmed]);
+          if (jsonl.steps.length > 0) {
+            model = jsonl.model;
+            steps = jsonl.steps;
+          }
         }
       }
     } catch {

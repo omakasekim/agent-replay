@@ -1,6 +1,6 @@
 {
   "name": "agent-replay",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local-first AI coding agent session time-travel debugger, codebase touch heatmap, and token/cost timeline explorer.",
   "type": "module",
   "bin": {
@@ -14,7 +14,15 @@
     "preview": "vite preview",
     "test": "vitest run"
   },
-  "keywords": ["ai-agents", "replay", "debugger", "heatmap", "tokens", "diff", "cli"],
+  "keywords": [
+    "ai-agents",
+    "replay",
+    "debugger",
+    "heatmap",
+    "tokens",
+    "diff",
+    "cli"
+  ],
   "license": "MIT",
   "dependencies": {
     "lucide-react": "^0.460.0",
@@ -25,12 +33,13 @@
     "@types/node": "^22.9.0",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
-    "@vitejs/plugin-react": "^4.3.3",
+    "@vitejs/plugin-react": "^6.3.1",
     "autoprefixer": "^10.4.20",
-    "esbuild": "^0.24.0",
+    "esbuild": "^0.28.2",
     "postcss": "^8.4.49",
     "tailwindcss": "^3.4.15",
     "typescript": "^5.6.3",
-    "vitest": "^2.1.5"
+    "vite": "^8.4.5",
+    "vitest": "^5.1.2"
   }
 }
