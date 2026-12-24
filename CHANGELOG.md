@@ -2,7 +2,7 @@
 
 All notable changes to agent-replay are documented in this file.
 
-## Unreleased
+## [0.4.0] - 2026-12-24
 
 ### Fixed
 - **Tokens and costs were counted several times.** Claude Code repeats the usage of a response on every line it writes for it; each line with a tool call was charged again. Usage is now counted once per response. Responses without a tool call were left out and are now steps.

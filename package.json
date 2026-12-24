@@ -1,6 +1,6 @@
 {
   "name": "agent-replay",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Local-first AI coding agent session time-travel debugger, codebase touch heatmap, and token/cost timeline explorer.",
   "type": "module",
   "bin": {
