@@ -23,9 +23,14 @@ import {
 import { DEMO_AGENT_SESSION_JSON, DEMO_SESSION_PRESETS } from './core/demoSession.ts';
 import {
   buildReplaySession,
+  buildSnapshots,
   buildUnifiedDiffLines,
   generateRevertPatch,
   generateRollbackFromStepPatch,
+  pairSplitLines,
+  stepTokens,
+  thrashScore,
+  THRASH_EDITS,
 } from './core/parser.ts';
 import type { ReplaySession, StepKind } from './core/types.ts';
 import { ContextWindowXray, McpTopologyRadar } from './components/ContextMcpViews.tsx';
@@ -39,6 +44,7 @@ const KIND_BADGE: Record<StepKind, string> = {
   write: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
   command: 'bg-violet-500/15 text-violet-300 border-violet-500/30',
   search: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30',
+  other: 'bg-slate-700/40 text-slate-300 border-slate-600/40',
   reasoning: 'bg-slate-700/40 text-slate-300 border-slate-600/40',
 };
 
@@ -58,6 +64,7 @@ export function App() {
   const [selectedSnapFile, setSelectedSnapFile] = useState<string | null>(null);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState('');
+  const [notice, setNotice] = useState<string | null>(null);
 
   const isLocalServer =
     typeof window !== 'undefined' &&
@@ -66,14 +73,16 @@ export function App() {
   useEffect(() => {
     if (!isLocalServer) return;
     fetch('/api/session')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: ReplaySession | null) => {
-        if (data && Array.isArray(data.steps) && data.steps.length > 0) {
-          setSession(data);
-          setStepIdx(0);
-        }
+      .then(async (r) => {
+        // Other local servers, such as the development server, have no such address.
+        if (!r.ok || !r.headers.get('content-type')?.includes('application/json')) return;
+        const data = (await r.json()) as ReplaySession;
+        setSession({ ...data, snapshotsByStep: buildSnapshots(data.steps) });
+        setPresetId(data.isDemo ? data.id : 'custom');
+        setNotice(data.notices.join(' ') || null);
+        setStepIdx(0);
       })
-      .catch(() => {});
+      .catch((e: Error) => setNotice(`The session could not be loaded (${e.message}). This is the sample session.`));
   }, [isLocalServer]);
 
   useEffect(() => {
@@ -104,6 +113,7 @@ export function App() {
     setSession(buildReplaySession(found.raw, { id: found.id, isDemo: true }));
     setStepIdx(0);
     setPlaying(false);
+    setNotice(null);
   };
 
   // Cumulative token & cost curve data
@@ -111,30 +121,22 @@ export function App() {
     let cumTokens = 0;
     let cumCost = 0;
     return session.steps.map((s) => {
-      cumTokens += s.inputTokens + s.cacheReadTokens + s.outputTokens;
+      cumTokens += stepTokens(s);
       cumCost += s.costUsd;
       return {
         index: s.index,
         cumTokens,
         cumCost,
-        stepTokens: s.inputTokens + s.cacheReadTokens + s.outputTokens,
+        stepTokens: stepTokens(s),
         outcome: s.outcome,
         kind: s.kind,
       };
     });
   }, [session.steps]);
 
-  const cacheHitPct = useMemo(() => {
-    const denom = session.totals.inputTokens + session.totals.cacheReadTokens;
-    return denom > 0 ? Math.round((session.totals.cacheReadTokens / denom) * 100) : 0;
-  }, [session.totals]);
-
-  const wastedFailCost = useMemo(
-    () => session.steps.filter((s) => s.outcome === 'fail').reduce((acc, s) => acc + s.costUsd, 0),
-    [session.steps],
-  );
   const efficiency = useMemo(() => analyzeSessionEfficiency(session), [session]);
 
+  const cacheHitPct = efficiency.cacheHitPct;
   const exportAuditMd = () => {
     const md = formatSessionAuditMarkdown(session, efficiency);
     const blob = new Blob([md], { type: 'text/markdown' });
@@ -154,8 +156,8 @@ export function App() {
     }
     for (let i = 0; i <= stepIdx && i < session.steps.length; i++) {
       const s = session.steps[i];
-      if (!s.targetFile) continue;
-      const entry = map.get(s.targetFile) ?? { reads: 0, edits: 0, estimatedBytes: 300, touchedAtSteps: [] };
+      if (!s.targetFile || s.kind === 'other' || s.kind === 'command' || s.kind === 'reasoning') continue;
+      const entry = map.get(s.targetFile) ?? { reads: 0, edits: 0, estimatedBytes: 0, touchedAtSteps: [] };
       if (s.kind === 'edit' || s.kind === 'write') entry.edits += 1;
       else entry.reads += 1;
       entry.touchedAtSteps.push(i);
@@ -166,7 +168,7 @@ export function App() {
         path,
         reads: v.reads,
         edits: v.edits,
-        thrashScore: v.edits * 2 + v.reads,
+        thrashScore: thrashScore(v),
         estimatedBytes: v.estimatedBytes,
         touchedAtSteps: v.touchedAtSteps,
       }))
@@ -175,10 +177,7 @@ export function App() {
 
   const maxTokensInStep = useMemo(
     () =>
-      Math.max(
-        1,
-        ...session.steps.map((s) => s.inputTokens + s.cacheReadTokens + s.outputTokens),
-      ),
+      session.steps.reduce((m, s) => Math.max(m, stepTokens(s)), 1),
     [session.steps],
   );
 
@@ -191,34 +190,7 @@ export function App() {
     );
   }, [currentStep]);
 
-  // Split side-by-side pairs
-  const splitRows = useMemo(() => {
-    const rows: Array<{
-      oldLn: number | null;
-      oldText: string;
-      oldKind: 'del' | 'context' | 'empty';
-      newLn: number | null;
-      newText: string;
-      newKind: 'add' | 'context' | 'empty';
-    }> = [];
-    for (const l of stepDiffLines) {
-      if (l.type === 'context') {
-        rows.push({ oldLn: l.oldLn, oldText: l.text, oldKind: 'context', newLn: l.newLn, newText: l.text, newKind: 'context' });
-      } else if (l.type === 'del') {
-        rows.push({ oldLn: l.oldLn, oldText: l.text, oldKind: 'del', newLn: null, newText: '', newKind: 'empty' });
-      } else {
-        const last = rows[rows.length - 1];
-        if (last && last.oldKind === 'del' && last.newKind === 'empty') {
-          last.newLn = l.newLn;
-          last.newText = l.text;
-          last.newKind = 'add';
-        } else {
-          rows.push({ oldLn: null, oldText: '', oldKind: 'empty', newLn: l.newLn, newText: l.text, newKind: 'add' });
-        }
-      }
-    }
-    return rows;
-  }, [stepDiffLines]);
+  const splitRows = useMemo(() => pairSplitLines(stepDiffLines), [stepDiffLines]);
 
   const activePatch = useMemo(() => {
     if (!currentStep) return '';
@@ -238,7 +210,11 @@ export function App() {
       setSession(parsed);
       setStepIdx(0);
       setPlaying(false);
+      setNotice(parsed.notices.join(' ') || null);
+      return true;
     }
+    setNotice(`${label} contains no steps in a known format (Claude Code JSONL or a JSON list of steps). The session shown is unchanged.`);
+    return false;
   };
 
   const jumpToNext = (predicate: (s: ReplaySession['steps'][number]) => boolean) => {
@@ -259,15 +235,16 @@ export function App() {
       setCopiedPatch(true);
       setTimeout(() => setCopiedPatch(false), 1600);
     } catch {
-      /* ignore */
+      setNotice('The browser did not allow copying. Select the patch text, or use the .patch button.');
     }
   };
+  const hasPatch = activePatch.includes('diff --git');
 
   const downloadPatch = () => {
     const blob = new Blob([activePatch], { type: 'text/plain;charset=utf-8' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `revert-step-${stepIdx + 1}.patch`;
+    a.download = `${patchMode === 'step' ? 'revert' : 'rollback-to'}-step-${stepIdx + 1}.patch`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   };
@@ -314,7 +291,7 @@ export function App() {
                 </span>
                 {session.isDemo && (
                   <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
-                    INTERACTIVE TRACE
+                    SAMPLE SESSION
                   </span>
                 )}
               </div>
@@ -371,9 +348,9 @@ export function App() {
               <Coins className="h-3.5 w-3.5" />${session.totals.totalCostUsd.toFixed(4)}
             </span>
             <span className="hidden items-center gap-1 text-sky-300 md:inline-flex" title="Prompt cache hit ratio">
-              <Gauge className="h-3.5 w-3.5" /> {cacheHitPct}% cache
+              <Gauge className="h-3.5 w-3.5" /> {cacheHitPct === null ? 'no' : `${cacheHitPct}%`} cache
             </span>
-            <span className="text-rose-400">{session.totals.failedCommands} fail(s)</span>
+            <span className="text-rose-400">{session.totals.failedCommands} failed command(s)</span>
           </div>
 
           <button
@@ -404,6 +381,7 @@ export function App() {
               className="hidden"
               onChange={async (e) => {
                 const f = e.target.files?.[0];
+                e.target.value = '';
                 if (f) loadTranscriptText(await f.text(), f.name);
               }}
             />
@@ -411,13 +389,22 @@ export function App() {
         </div>
       </header>
 
+      {notice && (
+        <div role="status" className="flex items-center justify-between gap-3 border-b border-amber-500/40 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-200">
+          <span>{notice}</span>
+          <button type="button" aria-label="Close message" onClick={() => setNotice(null)}>
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {agentMode === 'context' ? (
         <ContextWindowXray />
       ) : agentMode === 'mcp' ? (
         <McpTopologyRadar />
       ) : (
       <>
-      {/* Efficiency Score + 8-Model Cost Comparator Strip */}
+      {/* Efficiency Score + Model Cost Comparator Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#090D16] px-4 py-1.5 text-[11px]">
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 font-mono font-bold text-violet-200">
@@ -428,7 +415,7 @@ export function App() {
           </span>
         </div>
         <div className="hidden items-center gap-1.5 font-mono text-[10px] xl:flex">
-          <span className="text-slate-500">Same trace on:</span>
+          <span className="text-slate-500">Same token counts on:</span>
           {efficiency.modelComparisons.slice(0, 4).map((m) => (
             <span key={m.id} className="rounded border border-slate-800 bg-[#111827] px-1.5 py-0.5 text-slate-300">
               {m.label.split(' ').slice(0, 2).join(' ')} <strong className="text-emerald-300">${m.totalUsd.toFixed(4)}</strong>
@@ -441,7 +428,7 @@ export function App() {
       {pasteOpen && (
         <div className="border-b border-slate-800 bg-[#0F172A] px-4 py-3">
           <div className="mb-1.5 flex items-center justify-between text-xs">
-            <span className="font-semibold text-violet-300">Paste Universal JSON or Claude Code JSONL session log (100% browser-local)</span>
+            <span className="font-semibold text-violet-300">Paste Universal JSON or Claude Code JSONL session log (stays in this browser)</span>
             <button type="button" onClick={() => setPasteOpen(false)} className="text-slate-400 hover:text-slate-100">
               <X className="h-4 w-4" />
             </button>
@@ -457,8 +444,7 @@ export function App() {
               type="button"
               onClick={() => {
                 if (pasteText.trim()) {
-                  loadTranscriptText(pasteText, 'pasted-session.jsonl');
-                  setPasteOpen(false);
+                  if (loadTranscriptText(pasteText, 'pasted-session.jsonl')) setPasteOpen(false);
                 }
               }}
               className="rounded bg-violet-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-violet-400"
@@ -476,6 +462,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setStepIdx((i) => Math.max(0, i - 1))}
+              aria-label="Previous step"
               className="rounded border border-slate-700 bg-[#111827] p-1 text-slate-300 hover:border-slate-500"
             >
               <ChevronLeft className="h-4 w-4" />
@@ -491,6 +478,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setStepIdx((i) => Math.min(session.steps.length - 1, i + 1))}
+              aria-label="Next step"
               className="rounded border border-slate-700 bg-[#111827] p-1 text-slate-300 hover:border-slate-500"
             >
               <ChevronRight className="h-4 w-4" />
@@ -511,7 +499,7 @@ export function App() {
               type="button"
               onClick={() => jumpToNext((s) => s.outcome === 'fail')}
               className="ml-1 inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20"
-              title="Jump to next failed command/test"
+              title="Jump to next failed step"
             >
               <FastForward className="h-3 w-3" /> Next Fail
             </button>
@@ -545,7 +533,7 @@ export function App() {
             <div className="text-[10px] leading-tight">
               <div className="font-semibold text-slate-300">Cumulative Burn</div>
               <div className="font-mono text-violet-300">
-                ${(burnCurve[stepIdx]?.cumCost ?? 0).toFixed(4)} · fail tax ${wastedFailCost.toFixed(4)}
+                ${(burnCurve[stepIdx]?.cumCost ?? 0).toFixed(4)} · failed steps ${efficiency.wastedUsd.toFixed(4)}
               </div>
             </div>
             <svg width={180} height={36} viewBox="0 0 320 44" className="overflow-visible">
@@ -569,10 +557,9 @@ export function App() {
         {/* Interactive per-step stacked token bar strip */}
         <div className="grid grid-flow-col gap-1.5 overflow-x-auto pb-1">
           {session.steps.map((s) => {
-            const total = s.inputTokens + s.cacheReadTokens + s.outputTokens;
-            const hPct = Math.max(16, Math.round((total / maxTokensInStep) * 100));
-            const outPct = Math.round((s.outputTokens / Math.max(1, total)) * 100);
-            const inPct = Math.round((s.inputTokens / Math.max(1, total)) * 100);
+            const total = stepTokens(s);
+            const hPct = (total / maxTokensInStep) * 100;
+            const outPct = (s.outputTokens / Math.max(1, total)) * 100;
             const active = s.index === stepIdx;
             const barColor =
               s.outcome === 'fail'
@@ -603,7 +590,7 @@ export function App() {
                     style={{ height: `${hPct}%` }}
                   >
                     <div className="w-full bg-violet-400" style={{ height: `${outPct}%` }} />
-                    <div className={`w-full ${barColor}`} style={{ height: `${Math.max(20, inPct)}%` }} />
+                    <div className={`w-full ${barColor}`} style={{ height: `${100 - outPct}%` }} />
                   </div>
                 </div>
                 <span className={`mt-0.5 font-mono text-[9px] ${s.outcome === 'fail' ? 'font-bold text-rose-400' : 'text-slate-400'}`}>
@@ -643,9 +630,9 @@ export function App() {
             </div>
           </div>
 
-          <div className="grid gap-2.5 p-4 sm:grid-cols-2">
+          <div className="grid max-h-[45%] gap-2.5 overflow-y-auto p-4 sm:grid-cols-2">
             {dynamicHeatmap.map((f) => {
-              const hot = f.edits >= 3 || f.thrashScore >= 6;
+              const hot = f.edits >= THRASH_EDITS;
               const warm = !hot && f.edits >= 1;
               const touched = f.reads + f.edits > 0;
               const tileStyle = hot
@@ -691,7 +678,7 @@ export function App() {
                   </div>
                   <div className="mt-2 flex items-center justify-between font-mono text-[11px] text-slate-400">
                     <span>{f.reads} reads · {f.edits} edits</span>
-                    <span>{f.estimatedBytes} B</span>
+                    <span>{f.estimatedBytes > 0 ? `${f.estimatedBytes.toLocaleString('en')} B` : 'size unknown'}</span>
                   </div>
                 </button>
               );
@@ -739,11 +726,13 @@ export function App() {
                     )}
                   </div>
                   <div className="font-mono text-[11px] text-slate-400">
-                    +{currentStep.inputTokens} in / {currentStep.cacheReadTokens} cache / {currentStep.outputTokens} out ·{' '}
+                    {currentStep.inputTokens} in / {currentStep.cacheReadTokens} cache read /{' '}
+                    {currentStep.cacheWrite5mTokens + currentStep.cacheWrite1hTokens} cache write / {currentStep.outputTokens} out ·{' '}
                     <span className="text-emerald-400">${currentStep.costUsd.toFixed(4)}</span>
                   </div>
                 </div>
                 <h2 className="mt-2 text-base font-bold text-slate-50">{currentStep.summary}</h2>
+                {currentStep.timestamp && <p className="mt-1 font-mono text-[11px] text-slate-500">{currentStep.timestamp}</p>}
                 {currentStep.targetFile && (
                   <p className="mt-1 font-mono text-xs text-sky-300">{currentStep.targetFile}</p>
                 )}
@@ -767,7 +756,7 @@ export function App() {
               {stepDiffLines.length > 0 && (
                 <div className="overflow-hidden rounded-xl border border-slate-800 bg-[#0B0F17]">
                   <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/70 px-3 py-1.5 text-xs font-semibold text-slate-300">
-                    <span>Step #{stepIdx + 1} Edit Diff</span>
+                    <span>Step #{stepIdx + 1} Edit Diff{currentStep.base === 'fragment' ? ' (edited piece only, line numbers are relative)' : ''}</span>
                     <button
                       type="button"
                       onClick={() => setDiffMode((m) => (m === 'unified' ? 'split' : 'unified'))}
@@ -826,7 +815,7 @@ export function App() {
                       Generate Revert Patch (`git apply`)
                     </h3>
                     <p className="text-[11px] text-slate-400">
-                      Undo just this edit or roll back every file modified after Step #{stepIdx + 1}.
+                      Undo just this edit, or every recorded edit after Step #{stepIdx + 1}. Changes made by shell commands are not recorded in a transcript.
                     </p>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -851,7 +840,8 @@ export function App() {
                     <button
                       type="button"
                       onClick={copyPatch}
-                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111827] px-2 py-1 text-[11px] text-slate-200 hover:border-sky-500"
+                      disabled={!hasPatch}
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111827] px-2 py-1 text-[11px] text-slate-200 hover:border-sky-500 disabled:opacity-40"
                     >
                       {copiedPatch ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
                       Copy
@@ -859,7 +849,8 @@ export function App() {
                     <button
                       type="button"
                       onClick={downloadPatch}
-                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111827] px-2 py-1 text-[11px] text-slate-200 hover:border-emerald-500"
+                      disabled={!hasPatch}
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111827] px-2 py-1 text-[11px] text-slate-200 hover:border-emerald-500 disabled:opacity-40"
                     >
                       <Download className="h-3 w-3 text-emerald-400" />
                       .patch

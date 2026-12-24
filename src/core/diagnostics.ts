@@ -1,4 +1,5 @@
 import type { ReplaySession } from './types.ts';
+import { stepTokens, THRASH_EDITS } from './parser.ts';
 import { CLAUDE_PRICE_TABLE, priceRequest, resolveClaudePricing } from './pricing.ts';
 
 export interface ModelPricing {
@@ -31,12 +32,14 @@ export interface ModelCostComparison {
   id: string;
   label: string;
   totalUsd: number;
-  deltaVsBasePct: number;
+  /** Change against the session cost, null when the session has no cost. */
+  deltaVsBasePct: number | null;
 }
 
 export interface SessionEfficiencyReport {
   efficiencyScore: number;
-  cacheHitPct: number;
+  /** Share of prompt tokens read from the cache, null without prompt tokens. */
+  cacheHitPct: number | null;
   thrashLoops: number;
   wastedTokens: number;
   wastedUsd: number;
@@ -48,21 +51,24 @@ export function estimateCostForModel(session: ReplaySession, pricing: ModelPrici
   const claude = resolveClaudePricing(pricing.id);
   if (claude) {
     // Price each step as its own request so per-request tiers (Claude Haiku 5.5) apply.
-    const usd = session.steps.reduce((acc, s) => acc + priceRequest(claude, s), 0);
-    return Number(usd.toFixed(4));
+    return session.steps.reduce((acc, s) => acc + priceRequest(claude, s), 0);
   }
-  const { inputTokens, cacheReadTokens, outputTokens } = session.totals;
-  const usd =
-    (inputTokens * pricing.inputPerM +
+  // These providers have no separate price for cache writes: they count as input.
+  const { inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens } = session.totals;
+  return (
+    ((inputTokens + cacheWriteTokens) * pricing.inputPerM +
       cacheReadTokens * pricing.cacheReadPerM +
       outputTokens * pricing.outputPerM) /
-    1_000_000;
-  return Number(usd.toFixed(4));
+    1_000_000
+  );
 }
 
 export function analyzeSessionEfficiency(session: ReplaySession): SessionEfficiencyReport {
-  const denom = session.totals.inputTokens + session.totals.cacheReadTokens;
-  const cacheHitPct = denom > 0 ? Math.round((session.totals.cacheReadTokens / denom) * 100) : 0;
+  const { inputTokens, cacheReadTokens, cacheWriteTokens, thrashFiles, failedCommands } = session.totals;
+  const prompt = inputTokens + cacheReadTokens + cacheWriteTokens;
+  const cacheShare = prompt > 0 ? cacheReadTokens / prompt : null;
+  const cacheHitPct = cacheShare === null ? null : Math.round(cacheShare * 100);
+  const isChange = (s: ReplaySession['steps'][number]) => s.kind === 'edit' || s.kind === 'write';
 
   let thrashLoops = 0;
   let wastedTokens = 0;
@@ -70,44 +76,44 @@ export function analyzeSessionEfficiency(session: ReplaySession): SessionEfficie
   for (let i = 0; i < session.steps.length; i++) {
     const s = session.steps[i];
     if (s.outcome === 'fail') {
-      wastedTokens += s.inputTokens + s.outputTokens;
+      wastedTokens += stepTokens(s);
       wastedUsd += s.costUsd;
-      const prevEdit = [...session.steps.slice(Math.max(0, i - 3), i)].reverse().find((p) => p.kind === 'edit');
-      const nextEdit = session.steps.slice(i + 1, Math.min(session.steps.length, i + 4)).find((p) => p.kind === 'edit');
-      if (prevEdit && nextEdit && prevEdit.targetFile === nextEdit.targetFile) {
+      const prevEdit = [...session.steps.slice(Math.max(0, i - 3), i)].reverse().find(isChange);
+      const nextEdit = session.steps.slice(i + 1, Math.min(session.steps.length, i + 4)).find(isChange);
+      if (prevEdit?.targetFile && nextEdit && prevEdit.targetFile === nextEdit.targetFile) {
         thrashLoops += 1;
       }
     }
   }
 
   let score = 100;
-  score -= session.totals.failedCommands * 11;
+  score -= failedCommands * 11;
   score -= thrashLoops * 12;
-  score -= session.totals.thrashFiles * 7;
-  if (cacheHitPct < 40) score -= 10;
+  score -= thrashFiles * 7;
+  if (cacheShare !== null && cacheShare < 0.4) score -= 10;
   const efficiencyScore = Math.max(15, Math.min(100, score));
 
   const recommendations: string[] = [];
   if (thrashLoops > 0) {
     recommendations.push(`Detected ${thrashLoops} Edit→Fail→Edit thrash loop(s). Run targeted typecheck/unit test before large multi-file edits.`);
   }
-  if (session.totals.thrashFiles > 0) {
-    const hottest = session.heatmap[0];
+  if (thrashFiles > 0) {
+    const hottest = session.heatmap.filter((h) => h.edits >= THRASH_EDITS).sort((a, b) => b.edits - a.edits)[0];
     if (hottest) {
       recommendations.push(`"${hottest.path}" was edited ${hottest.edits}× (${hottest.reads} reads) — batch related edits into a single structured patch.`);
     }
   }
-  if (cacheHitPct < 55) {
+  if (cacheShare !== null && cacheShare < 0.55) {
     recommendations.push(`Prompt cache hit rate is ${cacheHitPct}%. Keep system prompt & MCP tool definitions static across turns.`);
   }
   if (recommendations.length === 0) {
-    recommendations.push('Clean single-pass execution with high prompt cache reuse and zero thrash loops.');
+    recommendations.push('No thrash loop and no file edited three times or more found.');
   }
 
-  const baseUsd = Math.max(0.0001, session.totals.totalCostUsd);
+  const baseUsd = session.totals.totalCostUsd;
   const modelComparisons: ModelCostComparison[] = MODEL_PRICING_TABLE.map((m) => {
     const totalUsd = estimateCostForModel(session, m);
-    const deltaVsBasePct = Math.round(((totalUsd - baseUsd) / baseUsd) * 100);
+    const deltaVsBasePct = baseUsd > 0 ? Math.round(((totalUsd - baseUsd) / baseUsd) * 100) : null;
     return { id: m.id, label: m.label, totalUsd, deltaVsBasePct };
   });
 
@@ -116,26 +122,29 @@ export function analyzeSessionEfficiency(session: ReplaySession): SessionEfficie
     cacheHitPct,
     thrashLoops,
     wastedTokens,
-    wastedUsd: Number(wastedUsd.toFixed(4)),
+    wastedUsd,
     recommendations,
     modelComparisons,
   };
 }
 
 export function formatSessionAuditMarkdown(session: ReplaySession, eff: SessionEfficiencyReport): string {
+  const text = (v: string) => v.replace(/[\r\n`|]+/g, ' ').trim();
   const lines = [
-    `# agent-replay Session Audit — ${session.title}`,
-    `- Model: \`${session.model}\` | Steps: **${session.steps.length}** | Efficiency Score: **${eff.efficiencyScore}/100**`,
-    `- Total Tokens: **${session.totals.totalTokens.toLocaleString()}** | Cache Hit: **${eff.cacheHitPct}%** | Cost: **$${session.totals.totalCostUsd.toFixed(4)}**`,
-    `- Failed Commands: **${session.totals.failedCommands}** | Thrash Loops: **${eff.thrashLoops}** | Wasted Tax: **$${eff.wastedUsd.toFixed(4)}**`,
+    `# agent-replay Session Audit — ${text(session.title)}`,
+    `- Model: \`${text(session.model)}\` | Steps: **${session.steps.length}** | Efficiency Score: **${eff.efficiencyScore}/100**`,
+    `- Total Tokens: **${session.totals.totalTokens.toLocaleString()}** | Cache Hit: **${eff.cacheHitPct === null ? 'n/a' : `${eff.cacheHitPct}%`}** | Cost: **$${session.totals.totalCostUsd.toFixed(4)}**`,
+    `- Failed Commands: **${session.totals.failedCommands}** | Thrash Loops: **${eff.thrashLoops}** | Cost of failed steps: **$${eff.wastedUsd.toFixed(4)}**`,
     '',
     '## Model Cost Comparison',
+    'Same token counts at list prices. Another model would use other counts. Gemini and OpenAI prices are not re-verified.',
+    '',
     '| Model | Est. Cost | Delta |',
     '| :--- | ---: | ---: |',
-    ...eff.modelComparisons.map((m) => `| ${m.label} | $${m.totalUsd.toFixed(4)} | ${m.deltaVsBasePct > 0 ? '+' : ''}${m.deltaVsBasePct}% |`),
+    ...eff.modelComparisons.map((m) => `| ${m.label} | $${m.totalUsd.toFixed(4)} | ${m.deltaVsBasePct === null ? 'n/a' : `${m.deltaVsBasePct > 0 ? '+' : ''}${m.deltaVsBasePct}%`} |`),
     '',
     '## Harness Recommendations',
-    ...eff.recommendations.map((r) => `- ${r}`),
+    ...eff.recommendations.map((r) => `- ${text(r)}`),
   ];
   return lines.join('\n') + '\n';
 }

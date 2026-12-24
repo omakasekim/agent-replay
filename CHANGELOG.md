@@ -2,6 +2,30 @@
 
 All notable changes to agent-replay are documented in this file.
 
+## Unreleased
+
+### Fixed
+- **Tokens and costs were counted several times.** Claude Code repeats the usage of a response on every line it writes for it; each line with a tool call was charged again. Usage is now counted once per response. Responses without a tool call were left out and are now steps.
+- Cache writes were missing from token totals, the cache rate and the model comparison.
+- Internal transcript lines that copy tool calls were read as steps.
+- A missing, unreadable or unknown file silently showed the sample session. It is now an error, and the page says when a dropped or pasted file has no steps.
+- A request for `//` stopped the local server. A used port, a missing browser opener and a bad `--port` gave a stack trace or were ignored.
+- Patches used absolute paths and pieces of files, so `git apply` refused them. They now use the original file from the tool result and paths relative to the project.
+- A rollback deleted files that existed before their first recorded edit. File names with spaces, quotes or control characters now work.
+- An edit that the tool rejected changed the shown file.
+- Reading a file that contains `Error:` or `FAIL` counted as a failed step.
+- Tool names were matched by substring: `TodoWrite` was a file write and `create_thread` a read.
+- Files that were only read often counted as thrash hotspots, and the advice could name a file with no edits.
+- Split view paired removed and added lines wrongly. Bars had a minimum height and files a minimum size. Missing times were filled in.
+- `null` lines crashed the parser. Patches with thousands of hunks took quadratic time.
+
+### Added
+- `--json`, `--help` and `--version`.
+
+### Changed
+- Context Budget and MCP Radar say that their numbers are samples.
+- The local page answers unknown addresses with 404 and cannot be framed.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

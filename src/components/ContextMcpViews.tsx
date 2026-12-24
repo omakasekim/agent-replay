@@ -21,6 +21,13 @@ import {
   type McpPermission,
 } from '../core/contextAndMcp.ts';
 
+const CHARS_PER_TOKEN = 3.8;
+const estimateTokens = (text: string) => Math.ceil(text.length / CHARS_PER_TOKEN);
+
+const SampleNote = ({ children }: { children: string }) => (
+  <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-200">{children}</p>
+);
+
 const CAT_COLORS: Record<ContextCategory, { bar: string; text: string; label: string }> = {
   system: { bar: 'bg-sky-400', text: 'text-sky-300', label: 'System' },
   'mcp-schemas': { bar: 'bg-violet-400', text: 'text-violet-300', label: 'MCP Schemas' },
@@ -50,7 +57,7 @@ export function ContextWindowXray() {
 
   const addCustomSegment = () => {
     if (!customText.trim()) return;
-    const estTokens = Math.max(100, Math.round(customText.length / 3.8));
+    const estTokens = estimateTokens(customText);
     setSegments((prev) => [
       ...prev,
       {
@@ -61,7 +68,7 @@ export function ContextWindowXray() {
         prunable: true,
         enabled: true,
         compressionPct: 0,
-        note: `Measured locally (~${estTokens.toLocaleString()} tokens from ${customText.length.toLocaleString()} chars)`,
+        note: `Rough estimate: ${customText.length.toLocaleString('en')} characters / ${CHARS_PER_TOKEN}, not a tokenizer count`,
       },
     ]);
     setCustomText('');
@@ -139,14 +146,14 @@ export function ContextWindowXray() {
             onClick={() => setCustomOpen((v) => !v)}
             className="inline-flex items-center gap-1 rounded-lg border border-violet-500/40 bg-violet-500/15 px-2.5 py-1 font-semibold text-violet-200 hover:bg-violet-500/25"
           >
-            <Plus className="h-3.5 w-3.5" /> Measure Prompt
+            <Plus className="h-3.5 w-3.5" /> Estimate Prompt
           </button>
           <button
             type="button"
             onClick={autoTrimRecommended}
             className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-200 hover:bg-emerald-500/25"
           >
-            <Scissors className="h-3.5 w-3.5" /> Auto-Optimize
+            <Scissors className="h-3.5 w-3.5" /> Apply Example Trim
           </button>
           <button
             type="button"
@@ -168,13 +175,13 @@ export function ContextWindowXray() {
               placeholder="Segment label..."
             />
             <span className="font-mono text-xs text-violet-300">
-              Est. ~{Math.round(customText.length / 3.8).toLocaleString()} tokens
+              Est. ~{estimateTokens(customText).toLocaleString()} tokens
             </span>
           </div>
           <textarea
             value={customText}
             onChange={(e) => setCustomText(e.target.value)}
-            placeholder="Paste any system prompt, file content, or MCP JSON schema to measure its real token share..."
+            placeholder="Paste any system prompt, file content, or MCP JSON schema to estimate its token share (characters / 3.8)..."
             className="h-20 w-full rounded-lg border border-slate-700 bg-[#090D16] p-2.5 font-mono text-xs text-slate-100"
           />
           <div className="mt-2 flex justify-end gap-2">
@@ -185,6 +192,9 @@ export function ContextWindowXray() {
       )}
 
       <div className="flex-1 space-y-5 overflow-y-auto p-5">
+        <SampleNote>
+          Planning sheet with sample numbers. It is not computed from the loaded session: a transcript does not record how the prompt is made up.
+        </SampleNote>
         {/* Stacked Context Utilization Gauge */}
         <div className="rounded-xl border border-slate-800 bg-[#111827] p-5">
           <div className="flex flex-wrap items-end justify-between gap-4">
@@ -199,10 +209,10 @@ export function ContextWindowXray() {
             </div>
             <div className="flex flex-wrap gap-3 font-mono text-xs">
               <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-emerald-300">
-                Saved: <strong>{(summary.savedTokens / 1000).toFixed(1)}k tok</strong>
+                Trimmed: <strong>{(summary.savedTokens / 1000).toFixed(1)}k tok</strong>
               </div>
               <div className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-sky-300">
-                Est. 100-Turn Savings: <strong>${summary.savedCostPer100TurnsUsd.toFixed(2)}</strong>
+                100 turns, uncached, at ${CONTEXT_BUDGET_PRESETS[presetIdx].pricePerMillionUsd}/M: <strong>${summary.savedCostPer100TurnsUsd.toFixed(2)} less</strong>
               </div>
             </div>
           </div>
@@ -322,6 +332,7 @@ export function McpTopologyRadar() {
     <div className="grid flex-1 overflow-hidden bg-[#090D16] text-slate-100 lg:grid-cols-[1.05fr_1.25fr]">
       {/* Left: Visual MCP Hub-and-Spoke Topology SVG + Server Cards */}
       <section className="flex flex-col space-y-4 overflow-y-auto border-r border-slate-800 p-5">
+        <SampleNote>Sample servers and calls that show the view. They do not come from the loaded session.</SampleNote>
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#111827] px-4 py-3 text-xs">
           <div className="flex items-center gap-2 font-bold text-slate-100">
             <Network className="h-4 w-4 text-violet-400" />
@@ -389,16 +400,16 @@ export function McpTopologyRadar() {
           </svg>
         </div>
 
-        {/* Live Tool-Call Waterfall Trace */}
+        {/* Sample tool-call waterfall */}
         <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#111827] p-4">
           <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-200">
             <Activity className="h-3.5 w-3.5 text-sky-400" />
-            <span>MCP Tool-Call Execution Trace ({maxTraceEnd}ms)</span>
+            <span>Sample Tool-Call Trace ({maxTraceEnd}ms)</span>
           </div>
           <div className="space-y-2">
             {DEMO_MCP_TRACES.map((tr) => {
               const leftPct = (tr.startMs / maxTraceEnd) * 100;
-              const widthPct = Math.max(4, (tr.durationMs / maxTraceEnd) * 100);
+              const widthPct = (tr.durationMs / maxTraceEnd) * 100;
               return (
                 <button
                   key={tr.id}
@@ -415,7 +426,7 @@ export function McpTopologyRadar() {
                   <div className="mt-1.5 h-2 w-full rounded-full bg-slate-800/90 relative overflow-hidden">
                     <div
                       className={`absolute top-0 h-full rounded-full ${tr.status === 'error' ? 'bg-rose-500' : 'bg-violet-400'}`}
-                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%`, minWidth: 2 }}
                     />
                   </div>
                   <div className="mt-1 truncate font-mono text-[10px] text-slate-400">{tr.preview}</div>
@@ -443,7 +454,7 @@ export function McpTopologyRadar() {
           <div className="flex items-center gap-2">
             {savedMcpTok > 0 && (
               <span className="rounded bg-emerald-500/15 px-2 py-1 font-mono text-[11px] text-emerald-300">
-                -{savedMcpTok} tok saved
+                -{savedMcpTok} tok without the disabled servers
               </span>
             )}
             <button

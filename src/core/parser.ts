@@ -1,4 +1,4 @@
-import type { FileHeatmapEntry, ReplaySession, SessionStep, StepKind, StepOutcome } from './types.ts';
+import type { FileHeatmapEntry, ReplaySession, SessionStep, StepKind } from './types.ts';
 import { priceRequest, resolveClaudePricing, type RequestUsage } from './pricing.ts';
 
 /**
@@ -14,15 +14,20 @@ function estimateCostUsd(model: string | undefined, usage: RequestUsage): number
 }
 
 /** Cache-write token counts from an API `usage` object (5-minute and 1-hour TTLs). */
+const count = (v: unknown): number => {
+  const n = Number(v ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+
 function cacheWrites(usage: Record<string, unknown>): { cacheWrite5mTokens: number; cacheWrite1hTokens: number } {
   const split = usage.cache_creation;
   if (isRecord(split)) {
     return {
-      cacheWrite5mTokens: Number(split.ephemeral_5m_input_tokens ?? 0) || 0,
-      cacheWrite1hTokens: Number(split.ephemeral_1h_input_tokens ?? 0) || 0,
+      cacheWrite5mTokens: count(split.ephemeral_5m_input_tokens),
+      cacheWrite1hTokens: count(split.ephemeral_1h_input_tokens),
     };
   }
-  return { cacheWrite5mTokens: Number(usage.cache_creation_input_tokens ?? 0) || 0, cacheWrite1hTokens: 0 };
+  return { cacheWrite5mTokens: count(usage.cache_creation_input_tokens), cacheWrite1hTokens: 0 };
 }
 
 type DiffOp = { type: 'context' | 'add' | 'del'; text: string; oldLn: number | null; newLn: number | null };
@@ -140,12 +145,27 @@ export function buildUnifiedDiffLines(filePath: string, beforeText: string, afte
 const NO_EOL = '\u0000no-eol';
 const PATCH_CONTEXT = 3;
 
+/** File name as git writes it: quoted when it holds a quote, a backslash or a control character. */
+function gitPath(prefix: string, path: string): string {
+  const full = prefix + path;
+  if (!/["\\\u0000-\u001f\u007f]/.test(full)) return full;
+  const escaped = full.replace(/["\\]/g, '\\$&').replace(/[\u0000-\u001f\u007f]/g, (c) => `\\${c.charCodeAt(0).toString(8).padStart(3, '0')}`);
+  return `"${escaped}"`;
+}
+
 /**
  * Builds a `git apply`-compatible unified diff (3 lines of context per hunk, correct
- * line counts, and "\ No newline at end of file" markers). Returns '' when equal.
+ * line counts, and "\ No newline at end of file" markers). `null` stands for a file
+ * that does not exist. Returns '' when nothing changes.
  */
-function buildFilePatch(path: string, oldText: string, newText: string, note: string): string {
-  if (oldText === newText) return '';
+function buildFilePatch(path: string, oldContent: string | null, newContent: string | null, note: string): string {
+  if (oldContent === newContent) return '';
+  const oldText = oldContent ?? '';
+  const newText = newContent ?? '';
+  const header = [`diff --git ${gitPath('a/', path)} ${gitPath('b/', path)}`];
+  if (oldContent === null) header.push('new file mode 100644');
+  if (newContent === null) header.push('deleted file mode 100644');
+  if (oldText === newText) return header.join('\n') + '\n';
   const oldSplit = splitLines(oldText);
   const newSplit = splitLines(newText);
   // Tag a last line that has no newline so "x" and "x\n" compare as different lines.
@@ -167,11 +187,18 @@ function buildFilePatch(path: string, oldText: string, newText: string, note: st
     else groups.push([k, k]);
   }
 
+  // git ends a name that contains a space with a tab.
+  const side = (prefix: string) => gitPath(prefix, path) + (path.includes(' ') && !gitPath(prefix, path).startsWith('"') ? '\t' : '');
   const out: string[] = [
-    `--- ${oldText === '' ? '/dev/null' : `a/${path}`}`,
-    `+++ ${newText === '' ? '/dev/null' : `b/${path}`}`,
+    ...header,
+    `--- ${oldContent === null ? '/dev/null' : side('a/')}`,
+    `+++ ${newContent === null ? '/dev/null' : side('b/')}`,
   ];
   const cleanNote = note.replace(/[\r\n]+/g, ' ').trim();
+  // Lines before the current hunk on each side, for start positions of empty sides.
+  let oldBefore = 0;
+  let newBefore = 0;
+  let seen = 0;
   groups.forEach(([first, last], g) => {
     const from = Math.max(0, first - PATCH_CONTEXT);
     const to = Math.min(ops.length - 1, last + PATCH_CONTEXT);
@@ -180,12 +207,9 @@ function buildFilePatch(path: string, oldText: string, newText: string, note: st
     let newStart = 0;
     let oldCount = 0;
     let newCount = 0;
-    // Line before the hunk on each side, for start positions of empty sides.
-    let oldBefore = 0;
-    let newBefore = 0;
-    for (let k = 0; k < from; k++) {
-      if (ops[k].type !== 'add') oldBefore++;
-      if (ops[k].type !== 'del') newBefore++;
+    for (; seen < from; seen++) {
+      if (ops[seen].type !== 'add') oldBefore++;
+      if (ops[seen].type !== 'del') newBefore++;
     }
     for (const op of slice) {
       if (op.type !== 'add') {
@@ -212,26 +236,94 @@ function buildFilePatch(path: string, oldText: string, newText: string, note: st
   return out.join('\n') + '\n';
 }
 
+const isAbsolute = (path: string) => /^(\/|[A-Za-z]:[\\/])/.test(path);
+/** Comment text on one line, so that it cannot be read as part of a patch. */
+const oneLine = (text: string) => text.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+const isChange = (s: SessionStep) => (s.kind === 'edit' || s.kind === 'write') && s.targetFile !== undefined;
+
+const unknownNote = (path: string) => `# The transcript does not say whether ${oneLine(path)} existed before; this patch deletes it.\n`;
+
 export function generateRevertPatch(session: ReplaySession, stepIndex: number): string {
   const step = session.steps[stepIndex];
-  if (!step || !step.targetFile) return '# Selected step did not modify a file.';
-  const before = step.afterContent ?? '';
-  const after = step.beforeContent ?? '';
-  const patch = buildFilePatch(step.targetFile, before, after, `Revert step #${step.index + 1}: ${step.summary}`);
-  return patch || `# Step #${step.index + 1} did not change ${step.targetFile}.\n`;
+  if (!step || !step.targetFile || !isChange(step)) return '# Selected step did not modify a file.\n';
+  const path = oneLine(step.targetFile);
+  if (step.beforeContent === step.afterContent && step.base !== 'absent' && step.base !== 'unknown') {
+    return step.afterContent === undefined && step.outcome === 'ok'
+      ? `# The transcript does not contain the change to ${path}.\n`
+      : `# Step #${step.index + 1} did not change ${path}.\n`;
+  }
+  if (step.base === 'fragment') {
+    return `# No patch: the transcript does not contain the whole file ${path}, only the edited piece.\n`;
+  }
+  const before = step.base === 'absent' || step.base === 'unknown' ? null : step.beforeContent ?? '';
+  const outside = isAbsolute(step.targetFile);
+  const patch = buildFilePatch(
+    step.targetFile.replace(/^\/+/, ''),
+    step.afterContent ?? '',
+    before,
+    `Revert step #${step.index + 1}: ${step.summary}`,
+  );
+  return (
+    (step.base === 'unknown' ? unknownNote(path) : '') +
+    (outside ? `# ${path} is outside the project folder: apply this patch from the root folder.\n` : '') +
+    patch
+  );
 }
 
 export function generateRollbackFromStepPatch(session: ReplaySession, targetStepIndex: number): string {
-  const targetSnap = session.snapshotsByStep[targetStepIndex] ?? {};
-  const finalSnap = session.snapshotsByStep[session.snapshotsByStep.length - 1] ?? {};
-  const allPaths = Array.from(new Set([...Object.keys(targetSnap), ...Object.keys(finalSnap)])).sort();
-
+  const later = new Map<string, SessionStep[]>();
+  session.steps.forEach((s, i) => {
+    if (i > targetStepIndex && isChange(s) && s.outcome !== 'fail') later.set(s.targetFile!, [...(later.get(s.targetFile!) ?? []), s]);
+  });
   const chunks: string[] = [];
-  for (const p of allPaths) {
-    const patch = buildFilePatch(p, finalSnap[p] ?? '', targetSnap[p] ?? '', `Rollback to step #${targetStepIndex + 1}`);
+  const notes: string[] = [];
+  for (const [path, steps] of [...later].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    const first = steps[0];
+    const last = steps[steps.length - 1];
+    if (first.base === 'fragment' || last.base === 'fragment' || last.afterContent === undefined) {
+      notes.push(`# Left out: the transcript does not contain the whole file ${oneLine(path)}.\n`);
+      continue;
+    }
+    if (isAbsolute(path)) {
+      notes.push(`# Left out: ${oneLine(path)} is outside the project folder.\n`);
+      continue;
+    }
+    if (first.base === 'unknown') notes.push(unknownNote(path));
+    const target = first.base === 'absent' || first.base === 'unknown' ? null : first.beforeContent ?? '';
+    const patch = buildFilePatch(path, last.afterContent, target, `Rollback to step #${targetStepIndex + 1}`);
     if (patch) chunks.push(patch);
   }
-  return chunks.length > 0 ? chunks.join('') : `# Working tree matches step #${targetStepIndex + 1}; no rollback needed.\n`;
+  if (chunks.length === 0 && notes.length === 0) return `# No recorded edit after step #${targetStepIndex + 1}; no rollback needed.\n`;
+  return notes.join('') + chunks.join('');
+}
+
+export interface SplitRow {
+  oldLn: number | null;
+  oldText: string;
+  oldKind: 'del' | 'context' | 'empty';
+  newLn: number | null;
+  newText: string;
+  newKind: 'add' | 'context' | 'empty';
+}
+
+/** Side-by-side rows: the n-th removed line of a block stands next to its n-th added line. */
+export function pairSplitLines(lines: DiffOp[]): SplitRow[] {
+  const rows: SplitRow[] = [];
+  let next = 0; // first row of the current block that has no added line yet
+  for (const l of lines) {
+    if (l.type === 'context') {
+      rows.push({ oldLn: l.oldLn, oldText: l.text, oldKind: 'context', newLn: l.newLn, newText: l.text, newKind: 'context' });
+      next = rows.length;
+    } else if (l.type === 'del') {
+      rows.push({ oldLn: l.oldLn, oldText: l.text, oldKind: 'del', newLn: null, newText: '', newKind: 'empty' });
+    } else if (next < rows.length) {
+      Object.assign(rows[next++], { newLn: l.newLn, newText: l.text, newKind: 'add' });
+    } else {
+      rows.push({ oldLn: null, oldText: '', oldKind: 'empty', newLn: l.newLn, newText: l.text, newKind: 'add' });
+      next = rows.length;
+    }
+  }
+  return rows;
 }
 
 /** Literal (non-regex, no `$` patterns) replacement of the first or every occurrence. */
@@ -247,29 +339,30 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 function normalizeStepFromGeneric(raw: Record<string, unknown>, idx: number, sessionModel?: string): SessionStep {
   const kindRaw = String(raw.kind ?? raw.type ?? 'reasoning').toLowerCase();
   const kind: StepKind =
-    kindRaw === 'read' || kindRaw === 'edit' || kindRaw === 'write' || kindRaw === 'command' || kindRaw === 'search'
+    kindRaw === 'read' || kindRaw === 'edit' || kindRaw === 'write' || kindRaw === 'command' || kindRaw === 'search' || kindRaw === 'other'
       ? kindRaw
       : 'reasoning';
-  const inputTokens = Number(raw.inputTokens ?? raw.input_tokens ?? 0) || 0;
-  const cacheReadTokens = Number(raw.cacheReadTokens ?? raw.cache_read_input_tokens ?? 0) || 0;
-  const outputTokens = Number(raw.outputTokens ?? raw.output_tokens ?? 0) || 0;
+  const inputTokens = count(raw.inputTokens ?? raw.input_tokens);
+  const cacheReadTokens = count(raw.cacheReadTokens ?? raw.cache_read_input_tokens);
+  const outputTokens = count(raw.outputTokens ?? raw.output_tokens);
   const writes = cacheWrites(raw);
-  const cacheWrite5mTokens = Number(raw.cacheWriteTokens ?? 0) || writes.cacheWrite5mTokens;
+  const cacheWrite5mTokens = count(raw.cacheWriteTokens ?? raw.cacheWrite5mTokens) || writes.cacheWrite5mTokens;
+  const cacheWrite1hTokens = count(raw.cacheWrite1hTokens) || writes.cacheWrite1hTokens;
   const model = typeof raw.model === 'string' ? raw.model : sessionModel;
   const costUsd =
-    typeof raw.costUsd === 'number'
+    typeof raw.costUsd === 'number' && Number.isFinite(raw.costUsd)
       ? raw.costUsd
       : estimateCostUsd(model, {
           inputTokens,
           cacheReadTokens,
           outputTokens,
           cacheWrite5mTokens,
-          cacheWrite1hTokens: writes.cacheWrite1hTokens,
+          cacheWrite1hTokens,
         });
 
   return {
     index: idx,
-    timestamp: String(raw.timestamp ?? new Date(Date.UTC(2026, 10, 25, 10, idx)).toISOString()),
+    timestamp: typeof raw.timestamp === 'string' ? raw.timestamp : '',
     kind,
     outcome: raw.outcome === 'fail' ? 'fail' : 'ok',
     toolName: String(raw.toolName ?? raw.tool ?? kind),
@@ -279,155 +372,230 @@ function normalizeStepFromGeneric(raw: Record<string, unknown>, idx: number, ses
     outputPreview: typeof raw.outputPreview === 'string' ? raw.outputPreview : typeof raw.output === 'string' ? raw.output : undefined,
     beforeContent: typeof raw.beforeContent === 'string' ? raw.beforeContent : undefined,
     afterContent: typeof raw.afterContent === 'string' ? raw.afterContent : undefined,
+    base: raw.beforeContent ? 'whole' : 'absent',
     inputTokens,
     cacheReadTokens,
+    cacheWrite5mTokens,
+    cacheWrite1hTokens,
     outputTokens,
     costUsd,
   };
 }
 
-function parseJsonlEvents(lines: string[]): { model: string; steps: SessionStep[] } {
+/** Step kind of a tool, from its own name without an MCP server prefix. */
+function toolKind(toolName: string): StepKind {
+  const name = toolName.toLowerCase().split('__').pop() ?? '';
+  if (/^(read|view|notebookread)/.test(name)) return 'read';
+  if (/^(write|create_file)/.test(name)) return 'write';
+  if (/^(edit|multi_?edit|notebookedit|str_replace|replace|apply_patch)/.test(name)) return 'edit';
+  if (/^(bash|shell|powershell|command|run_command|run_terminal|exec)/.test(name)) return 'command';
+  if (/^(grep|glob|ls|list|find|search|web_?search|web_?fetch|toolsearch|codebase_search)/.test(name)) return 'search';
+  return 'other';
+}
+
+interface ToolResult {
+  text: string;
+  isError: boolean | undefined;
+  /** `originalFile` of Claude Code's own record: the file before the change, null if it did not exist. */
+  original: string | null | undefined;
+}
+
+const PREVIEW_CHARS = 800;
+
+function resultText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((c) => (isRecord(c) && typeof c.text === 'string' ? c.text : '')).join('\n');
+}
+
+const looksLikeStep = (o: Record<string, unknown>) =>
+  ['kind', 'tool', 'toolName', 'summary', 'command', 'targetFile', 'file'].some((k) => typeof o[k] === 'string');
+
+/** Transcripts also hold bookkeeping lines that copy tool calls; only messages count. */
+const isMessageLine = (o: Record<string, unknown>) =>
+  typeof o.type !== 'string' || typeof o.kind === 'string' || ['assistant', 'user', 'message'].includes(o.type);
+
+function parseEvents(lines: Array<Record<string, unknown>>): { model: string; steps: SessionStep[] } {
+  const events = lines.filter(isMessageLine);
   const steps: SessionStep[] = [];
   let model = 'claude-code-transcript';
-  const liveFiles = new Map<string, string>();
-  const toolUseById = new Map<string, number>();
+  const messageOf = (o: Record<string, unknown>) => (isRecord(o.message) ? o.message : o);
+  const blocksOf = (msg: Record<string, unknown>) =>
+    (Array.isArray(msg.content) ? msg.content : typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : []).filter(isRecord);
 
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    let obj: Record<string, unknown>;
-    try {
-      obj = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      continue;
+  // First pass: tool results, and one usage per API response. Claude Code writes one line
+  // per content block and repeats the usage of the response on each of them.
+  const results = new Map<string, ToolResult>();
+  const responses = new Map<string, { usage: Required<RequestUsage>; hasTool: boolean; text: string; done: boolean }>();
+  const keyOf = (o: Record<string, unknown>, i: number) => {
+    const id = messageOf(o).id;
+    return typeof id === 'string' ? id : `#${i}`;
+  };
+  let root = '';
+  events.forEach((obj, i) => {
+    if (!root && typeof obj.cwd === 'string') root = obj.cwd;
+    const msg = messageOf(obj);
+    const blocks = blocksOf(msg);
+    for (const b of blocks) {
+      if (b.type !== 'tool_result' || typeof b.tool_use_id !== 'string') continue;
+      const record = isRecord(obj.toolUseResult) ? obj.toolUseResult : {};
+      results.set(b.tool_use_id, {
+        text: resultText(b.content),
+        isError: typeof b.is_error === 'boolean' ? b.is_error : undefined,
+        original: typeof record.originalFile === 'string' || record.originalFile === null ? record.originalFile : undefined,
+      });
     }
+    const usage = isRecord(msg.usage) ? msg.usage : {};
+    const writes = cacheWrites(usage);
+    const key = keyOf(obj, i);
+    const r = responses.get(key) ?? {
+      usage: { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, cacheWrite5mTokens: 0, cacheWrite1hTokens: 0 },
+      hasTool: false,
+      text: '',
+      done: false,
+    };
+    const u = r.usage;
+    u.inputTokens = Math.max(u.inputTokens, count(usage.input_tokens));
+    u.cacheReadTokens = Math.max(u.cacheReadTokens, count(usage.cache_read_input_tokens));
+    u.outputTokens = Math.max(u.outputTokens, count(usage.output_tokens));
+    u.cacheWrite5mTokens = Math.max(u.cacheWrite5mTokens, writes.cacheWrite5mTokens);
+    u.cacheWrite1hTokens = Math.max(u.cacheWrite1hTokens, writes.cacheWrite1hTokens);
+    r.hasTool ||= blocks.some((b) => b.type === 'tool_use');
+    if (r.text.length < 200) r.text += blocks.map((b) => (b.type === 'text' && typeof b.text === 'string' ? `${b.text} ` : '')).join('');
+    responses.set(key, r);
+  });
+  root = root.replace(/[\\/]+$/, '');
+  const relative = (path: string) =>
+    root && (path.startsWith(`${root}/`) || path.startsWith(`${root}\\`)) ? path.slice(root.length + 1).replace(/\\/g, root.includes('\\') ? '/' : '\\') : path;
 
-    // Handle direct step-array JSONL
+  // Known content per file. `whole` is false when only an edited piece is known.
+  const files = new Map<string, { text: string; whole: boolean }>();
+  const seenTools = new Set<string>();
+
+  events.forEach((obj, i) => {
     if (typeof obj.kind === 'string' && typeof obj.summary === 'string') {
       steps.push(normalizeStepFromGeneric(obj, steps.length, model));
-      continue;
+      return;
+    }
+    const msg = messageOf(obj);
+    if (typeof msg.model === 'string' && msg.model !== '<synthetic>') model = msg.model;
+    const response = responses.get(keyOf(obj, i))!;
+    const push = (step: Pick<SessionStep, 'kind' | 'outcome' | 'toolName' | 'summary'> & Partial<SessionStep>) => {
+      const usage = response.done
+        ? { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, cacheWrite5mTokens: 0, cacheWrite1hTokens: 0 }
+        : response.usage;
+      response.done = true;
+      steps.push({
+        index: steps.length,
+        timestamp: typeof obj.timestamp === 'string' ? obj.timestamp : '',
+        ...step,
+        ...usage,
+        costUsd: estimateCostUsd(typeof msg.model === 'string' ? msg.model : model, usage),
+      });
+    };
+
+    const fromAssistant = obj.type === 'assistant' || msg.role === 'assistant';
+    if (!response.hasTool && fromAssistant && !response.done) {
+      const text = response.text.replace(/\s+/g, ' ').trim();
+      const spent = Object.values(response.usage).some((n) => n > 0);
+      if (text || spent) push({ kind: 'reasoning', outcome: 'ok', toolName: 'Message', summary: text ? clip(text, 160) : 'Response without text' });
+      return;
     }
 
-    const ts = String(obj.timestamp ?? new Date().toISOString());
-    const msg = (obj.message ?? obj) as Record<string, unknown>;
-    if (typeof msg.model === 'string') model = msg.model;
-    const usage = (msg.usage ?? {}) as Record<string, unknown>;
-    const inTok = Number(usage.input_tokens ?? 0) || 0;
-    const cacheTok = Number(usage.cache_read_input_tokens ?? 0) || 0;
-    const outTok = Number(usage.output_tokens ?? 0) || 0;
-    const writeTok = cacheWrites(usage);
-    const msgModel = typeof msg.model === 'string' ? msg.model : model;
+    for (const block of blocksOf(msg)) {
+      if (block.type !== 'tool_use') continue;
+      if (typeof block.id === 'string') {
+        if (seenTools.has(block.id)) continue;
+        seenTools.add(block.id);
+      }
+      const toolName = String(block.name ?? 'tool');
+      const input = isRecord(block.input) ? block.input : {};
+      const rawPath = [input.file_path, input.notebook_path, input.path].find((p): p is string => typeof p === 'string' && p !== '');
+      const path = rawPath === undefined ? undefined : relative(rawPath);
+      const kind = toolKind(toolName);
+      const command = typeof input.command === 'string' ? input.command : undefined;
+      const result = typeof block.id === 'string' ? results.get(block.id) : undefined;
+      // The is_error flag decides. Only commands without that flag are judged by their text.
+      const failed =
+        result !== undefined &&
+        (result.isError ?? (kind === 'command' && /\bFAIL\b|\bError:|(?:Command exited with|Exit) code [1-9]\d*\b/.test(result.text)));
 
-    const content = Array.isArray(msg.content) ? msg.content : [];
-    let usageAttributed = false;
-
-    for (const block of content as Array<Record<string, unknown>>) {
-      if (block?.type === 'tool_use') {
-        const toolName = String(block.name ?? 'tool');
-        const input = (block.input ?? {}) as Record<string, unknown>;
-        const filePath =
-          typeof input.file_path === 'string'
-            ? input.file_path
-            : typeof input.path === 'string'
-              ? input.path
-              : undefined;
-        const lower = toolName.toLowerCase();
-        const kind: StepKind =
-          lower.includes('read')
-            ? 'read'
-            : lower.includes('write')
-              ? 'write'
-              : lower.includes('edit') || lower.includes('replace')
-                ? 'edit'
-                : lower.includes('bash') || lower.includes('command')
-                  ? 'command'
-                  : 'search';
-
+      let change: Partial<SessionStep> = {};
+      if (path !== undefined && (kind === 'edit' || kind === 'write')) {
+        const known = files.get(path);
         // Edit / MultiEdit carry old_string/new_string pairs; MultiEdit nests them in `edits`.
         const edits = (Array.isArray(input.edits) ? input.edits : [input]).filter(
           (e): e is Record<string, unknown> =>
             isRecord(e) && typeof e.old_string === 'string' && typeof e.new_string === 'string',
         );
-        const known = filePath !== undefined && liveFiles.has(filePath);
-        // A file first seen in an Edit is only known through its old_string(s).
-        let prevContent = filePath
-          ? known
-            ? liveFiles.get(filePath)
-            : kind === 'edit' && edits.length > 0
-              ? edits.map((e) => e.old_string as string).join('\n')
-              : ''
-          : undefined;
-        let nextContent = prevContent;
-        if (filePath && kind === 'write' && typeof input.content === 'string') {
-          nextContent = input.content;
-          liveFiles.set(filePath, nextContent);
-        } else if (filePath && kind === 'edit' && edits.length > 0) {
-          let text = prevContent ?? '';
-          for (const e of edits) {
-            text = applyEdit(text, e.old_string as string, e.new_string as string, e.replace_all === true);
+        if (failed) {
+          change = { beforeContent: known?.text, afterContent: known?.text, base: known?.whole ? 'whole' : 'fragment' };
+        } else if (kind === 'write' && typeof input.content === 'string') {
+          const before = result?.original ?? known?.text;
+          change = {
+            beforeContent: before ?? '',
+            afterContent: input.content,
+            base: result?.original === null ? 'absent' : before === undefined ? 'unknown' : result?.original !== undefined || known?.whole ? 'whole' : 'fragment',
+          };
+          files.set(path, { text: input.content, whole: true });
+        } else if (edits.length > 0) {
+          const apply = (start: string) => {
+            let text = start;
+            let found = true;
+            for (const e of edits) {
+              found &&= e.old_string === '' ? text === '' : text.includes(e.old_string as string);
+              text = applyEdit(text, e.old_string as string, e.new_string as string, e.replace_all === true);
+            }
+            return { text, found };
+          };
+          const start = result?.original ?? (result?.original === null ? '' : known?.text);
+          let whole = result?.original !== undefined || known?.whole === true;
+          let before = start;
+          let done = start === undefined ? undefined : apply(start);
+          if (before === undefined || !done?.found) {
+            // Unknown file, or it changed outside the recorded edits: only the edited piece is certain.
+            before = edits.map((e) => e.old_string as string).join('\n');
+            done = apply(before);
+            whole = false;
           }
-          nextContent = text;
-          liveFiles.set(filePath, nextContent);
-        } else if (!known) {
-          prevContent = filePath ? '' : undefined;
-          nextContent = prevContent;
-        }
-
-        const stepIdx = steps.length;
-        const iTok = usageAttributed ? 0 : inTok;
-        const cTok = usageAttributed ? 0 : cacheTok;
-        const oTok = usageAttributed ? 0 : outTok;
-        const w5Tok = usageAttributed ? 0 : writeTok.cacheWrite5mTokens;
-        const w1Tok = usageAttributed ? 0 : writeTok.cacheWrite1hTokens;
-        usageAttributed = true;
-
-        steps.push({
-          index: stepIdx,
-          timestamp: ts,
-          kind,
-          outcome: 'ok',
-          toolName,
-          targetFile: filePath,
-          summary: filePath
-            ? `${toolName} ${filePath.split('/').pop()}`
-            : typeof input.command === 'string'
-              ? `Run ${input.command.slice(0, 60)}`
-              : `Invoke ${toolName}`,
-          command: typeof input.command === 'string' ? input.command : undefined,
-          beforeContent: kind === 'edit' || kind === 'write' ? prevContent : undefined,
-          afterContent: kind === 'edit' || kind === 'write' ? nextContent : undefined,
-          inputTokens: iTok,
-          cacheReadTokens: cTok,
-          outputTokens: oTok,
-          costUsd: estimateCostUsd(msgModel, {
-            inputTokens: iTok,
-            cacheReadTokens: cTok,
-            outputTokens: oTok,
-            cacheWrite5mTokens: w5Tok,
-            cacheWrite1hTokens: w1Tok,
-          }),
-        });
-        if (typeof block.id === 'string') {
-          toolUseById.set(block.id, stepIdx);
-        }
-      } else if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string') {
-        const idx = toolUseById.get(block.tool_use_id);
-        if (idx !== undefined && steps[idx]) {
-          const textOut =
-            typeof block.content === 'string'
-              ? block.content
-              : Array.isArray(block.content)
-                ? block.content.map((c) => (typeof c?.text === 'string' ? c.text : '')).join('\n')
-                : '';
-          steps[idx].outputPreview = textOut.slice(0, 800);
-          if (block.is_error === true || /\bFAIL\b|\bError:|Command exited with code [1-9]\d*\b/.test(textOut)) {
-            steps[idx].outcome = 'fail';
-          }
+          change = { beforeContent: before, afterContent: done.text, base: result?.original === null ? 'absent' : whole ? 'whole' : 'fragment' };
+          files.set(path, { text: done.text, whole });
         }
       }
+
+      push({
+        kind,
+        outcome: failed ? 'fail' : 'ok',
+        toolName,
+        targetFile: path,
+        summary: path !== undefined ? `${toolName} ${path.split('/').pop()}` : command !== undefined ? `Run ${clip(command.replace(/\s+/g, ' '), 60)}` : `Invoke ${toolName}`,
+        command,
+        outputPreview: result === undefined ? undefined : clip(result.text, PREVIEW_CHARS),
+        ...change,
+      });
     }
-  }
+  });
 
   return { model, steps };
+}
+
+const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…` : text);
+
+/**
+ * File contents known after each step. Steps that change no file share the same object,
+ * so long sessions stay small in memory; treat the snapshots as read-only.
+ */
+export function buildSnapshots(steps: SessionStep[]): Array<Record<string, string>> {
+  let current: Record<string, string> = {};
+  return steps.map((step) => {
+    const { targetFile: path, afterContent: text, kind } = step;
+    const reads = kind === 'read' || kind === 'search';
+    const changes = kind === 'edit' || kind === 'write';
+    if (path !== undefined && text !== undefined && (changes || (reads && !Object.hasOwn(current, path))) && current[path] !== text) {
+      current = { ...current, [path]: text };
+    }
+    return current;
+  });
 }
 
 export function buildReplaySession(
@@ -437,113 +605,100 @@ export function buildReplaySession(
   let title = opts.title ?? 'Agent Coding Session';
   let model = 'agent-session-v1';
   let steps: SessionStep[] = [];
+  const notices: string[] = [];
+
+  const fromItems = (items: unknown[]) => {
+    const records = items.filter(isRecord);
+    if (records.some((r) => isRecord(r.message))) {
+      ({ model, steps } = parseEvents(records));
+    } else {
+      steps = records.filter(looksLikeStep).map((item, idx) => normalizeStepFromGeneric(item, idx, model));
+    }
+  };
 
   const trimmed = rawText.trim();
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      const fromItems = (items: unknown[]) =>
-        items.filter(isRecord).map((item, idx) => normalizeStepFromGeneric(item, idx, model));
-      if (Array.isArray(parsed)) {
-        steps = fromItems(parsed);
-      } else if (isRecord(parsed)) {
-        if (typeof parsed.title === 'string') title = parsed.title;
-        if (typeof parsed.model === 'string') model = parsed.model;
-        if (Array.isArray(parsed.steps)) {
-          steps = fromItems(parsed.steps);
-        } else {
-          // A one-line JSONL transcript parses as a single event object.
-          const jsonl = parseJsonlEvents([trimmed]);
-          if (jsonl.steps.length > 0) {
-            model = jsonl.model;
-            steps = jsonl.steps;
-          }
-        }
-      }
-    } catch {
-      const jsonl = parseJsonlEvents(trimmed.split('\n'));
-      model = jsonl.model;
-      steps = jsonl.steps;
-    }
+  let whole: unknown;
+  try {
+    whole = JSON.parse(trimmed);
+  } catch {
+    whole = undefined;
+  }
+  if (Array.isArray(whole)) {
+    fromItems(whole);
+  } else if (isRecord(whole) && Array.isArray(whole.steps)) {
+    if (typeof whole.title === 'string') title = whole.title;
+    if (typeof whole.model === 'string') model = whole.model;
+    fromItems(whole.steps);
   } else {
-    const jsonl = parseJsonlEvents(trimmed.split('\n'));
-    model = jsonl.model;
-    steps = jsonl.steps;
-  }
-
-  // Reconstruct per-step file snapshots + cumulative touch heatmap
-  const snapshotsByStep: Array<Record<string, string>> = [];
-  const workingSnap: Record<string, string> = {};
-  const touchMap = new Map<string, { reads: number; edits: number; steps: number[]; bytes: number }>();
-
-  for (const step of steps) {
-    if (step.targetFile) {
-      const entry = touchMap.get(step.targetFile) ?? { reads: 0, edits: 0, steps: [], bytes: 180 };
-      if (step.kind === 'read' || step.kind === 'search') {
-        entry.reads += 1;
-        if (step.afterContent && !(step.targetFile in workingSnap)) {
-          workingSnap[step.targetFile] = step.afterContent;
-        }
-      } else if (step.kind === 'edit' || step.kind === 'write') {
-        entry.edits += 1;
-        if (step.beforeContent !== undefined && !(step.targetFile in workingSnap)) {
-          // Initialize pre-step baseline cleanly if this is the first touch
-        }
-        if (step.afterContent !== undefined) {
-          workingSnap[step.targetFile] = step.afterContent;
-        }
+    let unreadable = 0;
+    const events: Array<Record<string, unknown>> = [];
+    for (const line of trimmed.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const value = JSON.parse(line) as unknown;
+        if (isRecord(value)) events.push(value);
+      } catch {
+        unreadable++;
       }
-      const snapContent = workingSnap[step.targetFile] ?? step.afterContent ?? step.beforeContent ?? '';
-      entry.bytes = Math.max(entry.bytes, snapContent.length);
-      if (!entry.steps.includes(step.index)) entry.steps.push(step.index);
-      touchMap.set(step.targetFile, entry);
     }
-    snapshotsByStep.push({ ...workingSnap });
+    ({ model, steps } = parseEvents(events));
+    if (unreadable > 0) notices.push(`${unreadable} line${unreadable === 1 ? ' is' : 's are'} not valid JSON and left out.`);
   }
 
+  const snapshotsByStep = buildSnapshots(steps);
+  const touchMap = new Map<string, { reads: number; edits: number; steps: number[]; text: string }>();
+  steps.forEach((step, i) => {
+    const change = step.kind === 'edit' || step.kind === 'write';
+    if (!step.targetFile || !(change || step.kind === 'read' || step.kind === 'search')) return;
+    const entry = touchMap.get(step.targetFile) ?? { reads: 0, edits: 0, steps: [], text: '' };
+    if (change) entry.edits += 1;
+    else entry.reads += 1;
+    const text = snapshotsByStep[i][step.targetFile] ?? '';
+    if (text.length > entry.text.length) entry.text = text;
+    entry.steps.push(step.index);
+    touchMap.set(step.targetFile, entry);
+  });
+
+  const encoder = new TextEncoder();
   const heatmap: FileHeatmapEntry[] = Array.from(touchMap.entries())
-    .map(([path, info]) => {
-      const thrashScore = info.edits * 2 + info.reads + (info.edits >= 3 ? 3 : 0);
-      return {
-        path,
-        reads: info.reads,
-        edits: info.edits,
-        thrashScore,
-        estimatedBytes: info.bytes,
-        touchedAtSteps: info.steps,
-      };
-    })
+    .map(([path, info]) => ({
+      path,
+      reads: info.reads,
+      edits: info.edits,
+      thrashScore: thrashScore(info),
+      estimatedBytes: encoder.encode(info.text).length,
+      touchedAtSteps: info.steps,
+    }))
     .sort((a, b) => b.thrashScore - a.thrashScore);
 
-  const totals = steps.reduce(
-    (acc, s) => {
-      acc.inputTokens += s.inputTokens;
-      acc.cacheReadTokens += s.cacheReadTokens;
-      acc.outputTokens += s.outputTokens;
-      acc.totalTokens += s.inputTokens + s.cacheReadTokens + s.outputTokens;
-      acc.totalCostUsd += s.costUsd;
-      if (s.kind === 'command' && s.outcome === 'fail') acc.failedCommands += 1;
-      return acc;
-    },
-    {
-      inputTokens: 0,
-      cacheReadTokens: 0,
-      outputTokens: 0,
-      totalTokens: 0,
-      totalCostUsd: 0,
-      failedCommands: 0,
-      thrashFiles: heatmap.filter((h) => h.edits >= 3 || h.thrashScore >= 6).length,
-    },
-  );
-
-  return {
-    id: opts.id ?? 'session-1',
-    title,
-    model,
-    isDemo: Boolean(opts.isDemo),
-    steps,
-    snapshotsByStep,
-    heatmap,
-    totals,
+  const totals = {
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    totalCostUsd: 0,
+    failedCommands: 0,
+    thrashFiles: heatmap.filter((h) => h.edits >= THRASH_EDITS).length,
   };
+  for (const s of steps) {
+    totals.inputTokens += s.inputTokens;
+    totals.cacheReadTokens += s.cacheReadTokens;
+    totals.cacheWriteTokens += s.cacheWrite5mTokens + s.cacheWrite1hTokens;
+    totals.outputTokens += s.outputTokens;
+    totals.totalTokens += stepTokens(s);
+    totals.totalCostUsd += s.costUsd;
+    if (s.kind === 'command' && s.outcome === 'fail') totals.failedCommands += 1;
+  }
+
+  return { id: opts.id ?? 'session-1', title, model, isDemo: Boolean(opts.isDemo), notices, steps, snapshotsByStep, heatmap, totals };
 }
+
+/** A file edited this often in one session counts as a thrash hotspot. */
+export const THRASH_EDITS = 3;
+
+export const thrashScore = (f: { reads: number; edits: number }) => f.edits * 2 + f.reads + (f.edits >= THRASH_EDITS ? 3 : 0);
+
+/** All tokens of a step: input, cache reads, cache writes and output. */
+export const stepTokens = (s: SessionStep) =>
+  s.inputTokens + s.cacheReadTokens + s.cacheWrite5mTokens + s.cacheWrite1hTokens + s.outputTokens;

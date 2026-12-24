@@ -1,35 +1,29 @@
 ---
 name: agent-replay
 description: >
-  AI coding agent time-travel debugger with thrash-loop root-cause scoring, 8-model pricing comparator, live prompt/context budget trimmer, and MCP tool radar.
+  Replays a Claude Code session transcript step by step: tokens and cost per response, files touched, failed steps, edit loops, model cost comparison and git patches that undo edits.
 license: MIT
 ---
 
 # agent-replay
 
-Scrubs through multi-step coding agent JSONL sessions with token/cost deltas, file-touch heatmaps, and MCP latency diagnostics.
+Scrubs through a coding agent session with token and cost figures, a file-touch heatmap and revert patches.
 
 - **Live Interactive Workbench:** https://omakasekim.github.io/agent-replay/
 - **Repository:** https://github.com/omakasekim/agent-replay
 - **Category:** AI & Agents · **Deliverable:** Node CLI + Web
-- **Ecosystems:** `claude-code`, `codex`, `mcp`, `cursor`
-- **Stack:** React, TypeScript, JSONL, MCP
+- **Ecosystems:** `claude-code`
+- **Stack:** React, TypeScript, JSONL
 
 ## When to Use This Skill
-Invoke `agent-replay` whenever the user wants to analyze, debug, simulate, or visualize workflows related to **AI & Agents** (claude-code, codex, mcp, cursor).
+Use it when the user wants to know what a Claude Code session did, what it cost, where it looped, or wants to undo its edits.
 
 ## Modes & Capabilities
-- **Session Time-Travel**
-- **Context Budget X-Ray**
-- **MCP Tool Radar**
+- **Session Time-Travel**: works on the loaded session.
+- **Context Budget X-Ray** and **MCP Tool Radar**: planning views with sample numbers, not measurements of the session.
 
 ## Operating Workflow
-1. **Local CLI / Companion Execution:**
-   ```bash
-   npx agent-replay (or node bin/agent-replay.js after npm run build)
-   ```
-   Scrub local Claude Code / Codex / MCP JSONL sessions with token burn curves and thrash-loop scoring.
-2. **Interactive Visual Inspection:**
-   Direct the user to the zero-backend browser workbench at https://omakasekim.github.io/agent-replay/ (supports URL-hash state sharing, built-in realistic presets, `Cmd/Ctrl + K` command palette, and JSON/Markdown/config exports).
-3. **Structured Output:**
-   Summarize concrete findings, diagnostics, and copy-pasteable remediation commands concisely so the user can act immediately without manual guesswork.
+1. Build once: `npm install && npm run build` in the repository.
+2. Read the facts: `node bin/agent-replay.js --json <session.jsonl>` prints the session, its totals and the efficiency report. Transcripts are under `~/.claude/projects/`.
+3. For a visual look: `node bin/agent-replay.js <session.jsonl>` serves the page on 127.0.0.1, or drop the file on https://omakasekim.github.io/agent-replay/ (it is read in the browser).
+4. Report the findings. Costs are list prices; the Gemini and OpenAI rows are not re-verified, and changes made by shell commands are not in a transcript.
